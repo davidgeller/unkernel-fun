@@ -1,0 +1,2539 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ux - the unkernel app explorer.
+
+An ASCII/curses catalog of Linux programs for the unkernel.dev browser VM,
+plus a built-in network diagnostics suite designed around how unkernel's
+network actually works (TCP over a Wisp WebSocket proxy, no ICMP beyond the
+gateway, no UDP, placeholder DNS).
+
+  ux                 open the catalog
+  ux <tool> --help   run a built-in tool directly (ux ping example.com)
+
+Standard library only. Python 3.8+.
+"""
+
+import argparse
+import curses
+import ipaddress
+import json
+import locale
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import ssl
+import statistics
+import struct
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+VERSION = "0.1.0"
+UA = "ux/%s (unkernel app explorer)" % VERSION
+SELF = os.path.realpath(__file__)
+PLACEHOLDER_NET = ipaddress.ip_network("198.18.0.0/15")
+DATA_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "ux")
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "ux")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Terminal output helpers (plain CLI mode)
+# ════════════════════════════════════════════════════════════════════════════
+
+def _utf8_ok():
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower()
+    return "utf" in enc and not os.environ.get("UX_ASCII")
+
+
+UTF8 = _utf8_ok()
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+
+def _c(code):
+    return lambda t: ("\033[%sm%s\033[0m" % (code, t)) if COLOR else str(t)
+
+
+bold, dim, red, green, yellow, blue, magenta, cyan = (
+    _c("1"), _c("2"), _c("31"), _c("32"), _c("33"), _c("34"), _c("35"), _c("36"))
+
+BAR = "█" if UTF8 else "#"
+HBAR = "━" if UTF8 else "="
+OK = "✓" if UTF8 else "ok"
+BAD = "✗" if UTF8 else "x"
+ARROW = "→" if UTF8 else "->"
+SPARKS = "▁▂▃▄▅▆▇█" if UTF8 else "_.-=+*#@"
+
+
+def term_width():
+    return max(40, min(shutil.get_terminal_size((80, 24)).columns, 100))
+
+
+def header(title):
+    w = term_width()
+    print()
+    print(bold(cyan("%s%s %s " % (HBAR, HBAR, title))) + cyan(HBAR * max(0, w - len(title) - 4)))
+
+
+def kv(key, value, width=18):
+    print("  %s %s" % (dim(str(key).ljust(width)), value))
+
+
+def note(text):
+    for line in textwrap.wrap(text, term_width() - 4):
+        print("  " + dim(line))
+
+
+def fail(msg, code=1):
+    print(red("%s %s" % (BAD, msg)), file=sys.stderr)
+    sys.exit(code)
+
+
+def ms(seconds):
+    if seconds is None:
+        return "-"
+    v = seconds * 1000
+    return "%.0f ms" % v if v >= 10 else "%.1f ms" % v
+
+
+def bar(value, vmax, width):
+    if vmax <= 0 or value is None:
+        return ""
+    n = value / vmax * width
+    full = int(n)
+    s = BAR * full
+    if UTF8 and n - full > 0.5:
+        s += "▌"
+    return s or ("▏" if UTF8 else "|")
+
+
+def human_bytes(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return ("%.0f %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1024.0
+
+
+def mbps(nbytes, seconds):
+    return (nbytes * 8 / 1e6 / seconds) if seconds > 0 else 0.0
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Network plumbing
+# ════════════════════════════════════════════════════════════════════════════
+
+def is_placeholder(ip):
+    try:
+        return ipaddress.ip_address(ip) in PLACEHOLDER_NET
+    except ValueError:
+        return False
+
+
+def tls_context(verify=True):
+    ctx = ssl.create_default_context()
+    if not verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def resolve(host):
+    """System resolver. Returns (ip, seconds)."""
+    t0 = time.perf_counter()
+    infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    return infos[0][4][0], time.perf_counter() - t0
+
+
+def http_json(url, data=None, headers=None, timeout=15, method=None):
+    h = {"User-Agent": UA, "Accept": "application/json"}
+    h.update(headers or {})
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=h, method=method)
+    with urllib.request.urlopen(req, timeout=timeout, context=tls_context()) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def split_hostport(text, default_port):
+    """'host', 'host:port', 'https://host/x', '[v6]:p' -> (host, port)."""
+    text = text.strip()
+    if "://" in text:
+        u = urllib.parse.urlsplit(text)
+        port = u.port or {"http": 80, "https": 443}.get(u.scheme, default_port)
+        return u.hostname, port
+    m = re.match(r"^\[(.+)\](?::(\d+))?$", text)
+    if m:
+        return m.group(1), int(m.group(2) or default_port)
+    if text.count(":") == 1:
+        h, p = text.split(":")
+        if p.isdigit():
+            return h, int(p)
+    return text, default_port
+
+
+def probe_rtt(host, port=443, timeout=5.0, mode=None):
+    """
+    One timed probe. Returns dict(connect=, handshake=, error=).
+
+    Through Wisp the guest's TCP handshake may complete against the local
+    user-mode stack, so 'connect' alone can under-report.  For 443 we time a
+    TLS handshake and for 80 an HTTP HEAD: both need a real round trip to the
+    far end, so 'handshake' is the honest latency figure.
+    """
+    mode = mode or ("tls" if port in (443, 8443, 993, 995, 465) else
+                    "http" if port in (80, 8080, 8000) else "tcp")
+    res = {"connect": None, "handshake": None, "error": None, "mode": mode}
+    s = None
+    try:
+        t0 = time.perf_counter()
+        s = socket.create_connection((host, port), timeout=timeout)
+        t1 = time.perf_counter()
+        res["connect"] = t1 - t0
+        if mode == "tls":
+            ss = tls_context(verify=False).wrap_socket(s, server_hostname=host)
+            s = ss
+            res["handshake"] = time.perf_counter() - t1
+        elif mode == "http":
+            s.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                       "Connection: close\r\n\r\n" % (host, UA)).encode())
+            first = s.recv(1)
+            if not first:
+                raise ConnectionError("closed without reply")
+            res["handshake"] = time.perf_counter() - t1
+    except socket.timeout:
+        res["error"] = "timeout"
+    except ConnectionRefusedError:
+        res["error"] = "refused"
+    except ssl.SSLError as e:
+        res["error"] = "tls: %s" % (e.reason or e)
+    except OSError as e:
+        res["error"] = e.strerror or str(e)
+    finally:
+        if s:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return res
+
+
+def rtt_of(r):
+    return r["handshake"] if r["handshake"] is not None else r["connect"]
+
+
+# ── local interface facts ────────────────────────────────────────────────────
+
+def _ioctl_addr(ifname, req):
+    import fcntl
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = fcntl.ioctl(s.fileno(), req, struct.pack("256s", ifname[:15].encode()))
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def _read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def interfaces():
+    out = []
+    for line in _read("/proc/net/dev").splitlines()[2:]:
+        name, _, rest = line.partition(":")
+        name = name.strip()
+        f = rest.split()
+        if len(f) < 16:
+            continue
+        ip = _ioctl_addr(name, 0x8915)  # SIOCGIFADDR
+        mask = _ioctl_addr(name, 0x891B)  # SIOCGIFNETMASK
+        prefix = None
+        if mask:
+            prefix = ipaddress.ip_network("0.0.0.0/%s" % mask).prefixlen
+        out.append({
+            "name": name, "ip": ip, "prefix": prefix,
+            "mac": _read("/sys/class/net/%s/address" % name),
+            "mtu": _read("/sys/class/net/%s/mtu" % name),
+            "state": _read("/sys/class/net/%s/operstate" % name, "?"),
+            "rx": int(f[0]), "rxp": int(f[1]), "tx": int(f[8]), "txp": int(f[9]),
+        })
+    return out
+
+
+def default_gateway():
+    for line in _read("/proc/net/route").splitlines()[1:]:
+        f = line.split()
+        if len(f) > 2 and f[1] == "00000000":
+            return socket.inet_ntoa(struct.pack("<L", int(f[2], 16))), f[0]
+    return None, None
+
+
+def dns_servers():
+    return [l.split()[1] for l in _read("/etc/resolv.conf").splitlines()
+            if l.startswith("nameserver") and len(l.split()) > 1]
+
+
+def distro():
+    info = {}
+    for line in _read("/etc/os-release").splitlines():
+        k, _, v = line.partition("=")
+        info[k] = v.strip('"')
+    return info.get("PRETTY_NAME") or info.get("NAME") or "Linux", info.get("ID", "")
+
+
+def dns_mode():
+    """('placeholder'|'real'|'broken', detail)."""
+    try:
+        ip, dt = resolve("example.com")
+    except OSError as e:
+        return "broken", str(e)
+    if is_placeholder(ip):
+        return "placeholder", ip
+    return "real", ip
+
+
+def system_ping(host, count=1, timeout=1):
+    """ICMP via the system ping (works to the gateway only on unkernel)."""
+    ping = shutil.which("ping")
+    if not ping:
+        return None
+    try:
+        out = subprocess.run([ping, "-c", str(count), "-W", str(timeout), host],
+                             capture_output=True, text=True, timeout=count * timeout + 3).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    m = re.findall(r"time[=<]([\d.]+)\s*ms", out)
+    return [float(x) / 1000 for x in m] if m else None
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Built-in tools (each is also a CLI subcommand)
+# ════════════════════════════════════════════════════════════════════════════
+
+def cmd_info(a):
+    """Network overview: interfaces, gateway, DNS, egress."""
+    name, _ = distro()
+    u = os.uname()
+    header("System")
+    kv("host", socket.gethostname())
+    kv("os", name)
+    kv("kernel", "%s %s (%s)" % (u.sysname, u.release, u.machine))
+
+    header("Interfaces")
+    for i in interfaces():
+        addr = "%s/%s" % (i["ip"], i["prefix"]) if i["ip"] else dim("no IPv4")
+        state = green(i["state"]) if i["state"] in ("up", "unknown") else yellow(i["state"])
+        print("  %s  %s  %s  mtu %s  %s" % (bold(i["name"].ljust(6)), addr.ljust(18), state,
+                                          i["mtu"] or "?", dim(i["mac"])))
+        print("  %s  rx %s (%d pkts)   tx %s (%d pkts)" % (
+            " " * 6, human_bytes(i["rx"]), i["rxp"], human_bytes(i["tx"]), i["txp"]))
+
+    header("Routing & DNS")
+    gw, dev = default_gateway()
+    kv("default gateway", "%s via %s" % (gw, dev) if gw else red("none - no network?"))
+    if gw:
+        icmp = system_ping(gw)
+        kv("gateway ICMP", green("reply %s" % ms(icmp[0])) if icmp else dim("no reply"))
+    kv("nameservers", ", ".join(dns_servers()) or dim("none"))
+    mode, detail = dns_mode()
+    if mode == "placeholder":
+        kv("DNS mode", yellow("placeholder") + dim("  example.com -> %s" % detail))
+        note("Names resolve to stand-in addresses in 198.18.0.0/15 and the Wisp proxy "
+             "resolves them for real at connect time. Use 'ux dns' for real answers (DNS over HTTPS).")
+    elif mode == "real":
+        kv("DNS mode", green("real") + dim("  example.com -> %s" % detail))
+    else:
+        kv("DNS mode", red("broken (%s)" % detail))
+
+    if a.offline:
+        return
+    header("Internet egress")
+    try:
+        ipinfo = my_ip_info()
+        kv("public IP", bold(ipinfo.get("ip", "?")))
+        loc = ", ".join(x for x in (ipinfo.get("city"), ipinfo.get("region"), ipinfo.get("country")) if x)
+        if loc:
+            kv("location", loc)
+        if ipinfo.get("org"):
+            kv("network", ipinfo["org"])
+        note("This is where your traffic exits to the internet. In the browser that is the "
+             "Wisp proxy's address, not your own machine's.")
+    except Exception as e:
+        kv("public IP", red("unavailable (%s)" % e))
+
+
+def my_ip_info():
+    errors = []
+    for url in ("https://ipinfo.io/json", "https://ifconfig.co/json", "https://api.ipify.org?format=json"):
+        try:
+            j = http_json(url, timeout=8)
+            if "country_iso" in j and "country" in j:  # ifconfig.co
+                j.setdefault("org", j.get("asn_org"))
+            return j
+        except Exception as e:
+            errors.append(str(e))
+    raise RuntimeError(errors[-1] if errors else "no service answered")
+
+
+def cmd_myip(a):
+    """Show the public IP the internet sees."""
+    j = my_ip_info()
+    if a.json:
+        print(json.dumps(j, indent=2))
+        return
+    header("Public IP")
+    for k in ("ip", "hostname", "city", "region", "country", "loc", "org", "timezone"):
+        if j.get(k):
+            kv(k, j[k])
+    note("In the browser this is the Wisp proxy's egress address.")
+
+
+def cmd_ping(a):
+    """TCP/TLS ping - latency without ICMP."""
+    host, port = split_hostport(a.host, a.port)
+    if a.icmp:
+        os.execvp("ping", ["ping", "-c", str(a.count or 4), host])
+    try:
+        ip, dns_t = resolve(host)
+    except OSError as e:
+        fail("cannot resolve %s: %s" % (host, e))
+    kind = ("TLS handshake" if port in (443, 8443, 993, 995, 465) else
+            "HTTP request" if port in (80, 8080, 8000) else "TCP connect")
+    print(bold("PING %s:%d" % (host, port)) + dim("  (%s%s) timed by %s" % (
+        ip, ", placeholder" if is_placeholder(ip) else "", kind)))
+    if kind == "TCP connect":
+        note("Plain TCP connects may be answered by the local network stack before the far "
+             "end is reached. Ports 443/80 give a true round trip.")
+    rtts, sent = [], 0
+    try:
+        while a.count == 0 or sent < a.count:
+            sent += 1
+            r = probe_rtt(host, port, timeout=a.timeout)
+            if r["error"]:
+                print("  seq=%-3d %s" % (sent, red(r["error"])))
+            else:
+                rtt = rtt_of(r)
+                rtts.append(rtt)
+                extra = ""
+                if r["handshake"] is not None:
+                    extra = dim("  (connect %s + %s %s)" % (ms(r["connect"]), r["mode"], ms(r["handshake"])))
+                print("  seq=%-3d time=%s%s" % (sent, bold(ms(rtt)), extra))
+            if a.count == 0 or sent < a.count:
+                time.sleep(a.interval)
+    except KeyboardInterrupt:
+        print()
+    loss = 100.0 * (sent - len(rtts)) / sent if sent else 0
+    print(dim("--- %s ping statistics ---" % host))
+    print("  %d probes, %d answered, %s loss" % (sent, len(rtts),
+                                                 (green if loss == 0 else red)("%.0f%%" % loss)))
+    if rtts:
+        dev = statistics.pstdev(rtts) if len(rtts) > 1 else 0
+        print("  min/avg/max/mdev = %s / %s / %s / %s" % (
+            ms(min(rtts)), ms(sum(rtts) / len(rtts)), ms(max(rtts)), ms(dev)))
+
+
+# ── Globalping (real ping / traceroute / mtr from probes around the world) ──
+
+GLOBALPING = "https://api.globalping.io/v1/measurements"
+
+
+def globalping(mtype, target, where="world", limit=1, options=None, quiet=False):
+    body = {"type": mtype, "target": target, "limit": limit,
+            "locations": [{"magic": where}]}
+    if options:
+        body["measurementOptions"] = options
+    try:
+        r = http_json(GLOBALPING, data=body, timeout=20)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode()).get("error", {}).get("message")
+        except Exception:
+            msg = None
+        if e.code == 429:
+            msg = "rate limited (the shared proxy address may have used the free quota; try later)"
+        raise RuntimeError("Globalping %d: %s" % (e.code, msg or e.reason))
+    mid = r["id"]
+    spin = "|/-\\"
+    t0 = time.time()
+    i = 0
+    while True:
+        time.sleep(0.7)
+        m = http_json("%s/%s" % (GLOBALPING, mid), timeout=15)
+        if m.get("status") != "in-progress":
+            if not quiet and sys.stdout.isatty():
+                sys.stdout.write("\r" + " " * 40 + "\r")
+            return m
+        if time.time() - t0 > 90:
+            raise RuntimeError("measurement timed out")
+        if not quiet and sys.stdout.isatty():
+            sys.stdout.write("\r  %s waiting for probes... %ds" % (spin[i % 4], time.time() - t0))
+            sys.stdout.flush()
+        i += 1
+
+
+def probe_label(p):
+    parts = [p.get("city"), p.get("state"), p.get("country")]
+    where = ", ".join(x for x in parts if x)
+    net = p.get("network") or ""
+    asn = ("AS%s" % p["asn"]) if p.get("asn") else ""
+    return "%s  %s" % (where, dim(" ".join(x for x in (net, asn) if x)))
+
+
+def print_globalping(m):
+    for res in m.get("results", []):
+        print()
+        print(bold(cyan("  probe: ")) + probe_label(res.get("probe", {})))
+        out = (res.get("result") or {}).get("rawOutput") or "(no output)"
+        for line in out.rstrip().splitlines():
+            print("    " + line)
+
+
+def gp_options(mtype, a):
+    if mtype == "ping":
+        return {"packets": getattr(a, "packets", 3) or 3}
+    if mtype in ("traceroute", "mtr"):
+        return {"protocol": getattr(a, "protocol", "ICMP") or "ICMP"}
+    if mtype == "dns":
+        return {"query": {"type": getattr(a, "qtype", "A") or "A"}}
+    return None
+
+
+def cmd_world(a):
+    """Run ping/traceroute/mtr/dns/http from Globalping probes worldwide."""
+    host, _ = split_hostport(a.target, 443)
+    target = a.target if a.type == "http" else host
+    header("%s %s from %s" % (a.type, target, a.where))
+    note("Runs on Globalping's volunteer probes (globalping.io), outside your browser. "
+         "This is how you get real ICMP and per-hop paths.")
+    try:
+        m = globalping(a.type, target, a.where, a.limit, gp_options(a.type, a))
+    except Exception as e:
+        fail(str(e))
+    if a.type == "ping" and a.limit > 1:
+        print()
+        print("  %-40s %9s %9s %9s %6s" % ("probe", "min", "avg", "max", "loss"))
+        for res in m.get("results", []):
+            st = (res.get("result") or {}).get("stats") or {}
+            p = res.get("probe", {})
+            lbl = ", ".join(x for x in (p.get("city"), p.get("country")) if x)[:40]
+            f = lambda v: ("%.1f ms" % v) if isinstance(v, (int, float)) else "-"
+            print("  %-40s %9s %9s %9s %5s%%" % (lbl, f(st.get("min")), f(st.get("avg")),
+                                                f(st.get("max")), st.get("loss", "-")))
+    else:
+        print_globalping(m)
+
+
+def cmd_trace(a):
+    """Traceroute: your local path + a real traceroute from a remote probe."""
+    host, port = split_hostport(a.host, 443)
+    header("Path from this VM to %s" % host)
+    gw, dev = default_gateway()
+    my = next((i for i in interfaces() if i["name"] == dev), None)
+    hops = []
+    hops.append(("this VM", "%s (%s)" % (my["ip"] if my else "?", dev or "?"), None, ""))
+    if gw:
+        icmp = system_ping(gw, count=3)
+        hops.append(("gateway", gw, (min(icmp) if icmp else None),
+                     "ICMP" if icmp else "no ICMP reply"))
+    hops.append(("Wisp proxy", "browser WebSocket " + ARROW + " internet", None,
+                 "TTL is not carried across"))
+    rs = [probe_rtt(host, port, timeout=6) for _ in range(3)]
+    good = [rtt_of(r) for r in rs if not r["error"]]
+    err = next((r["error"] for r in rs if r["error"]), "")
+    hops.append((host, "port %d" % port, (min(good) if good else None),
+                 ("best of 3 " + rs[0]["mode"].upper()) if good else red(err)))
+    for n, (name, where, t, how) in enumerate(hops, 1):
+        print("  %2d  %-12s %-34s %9s  %s" % (n, bold(name), where[:34],
+                                            ms(t) if t is not None else "*", dim(how)))
+    note("A per-hop traceroute can't be done from inside the browser: packets leave through "
+         "a WebSocket proxy that opens a fresh TCP connection, so TTLs and ICMP never come "
+         "back. ux asks a real probe on the internet instead:")
+    if a.local:
+        return
+    try:
+        m = globalping("mtr" if a.mtr else "traceroute", host, a.where, 1,
+                       {"protocol": a.protocol})
+        print_globalping(m)
+    except Exception as e:
+        print("  " + red("remote traceroute unavailable: %s" % e))
+
+
+# ── DNS ──────────────────────────────────────────────────────────────────────
+
+DOH = (("https://cloudflare-dns.com/dns-query", {"Accept": "application/dns-json"}),
+       ("https://dns.google/resolve", {}))
+RTYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA",
+          33: "SRV", 43: "DS", 48: "DNSKEY", 64: "SVCB", 65: "HTTPS", 257: "CAA"}
+RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}
+
+
+def doh_query(name, rtype):
+    last = None
+    for url, h in DOH:
+        try:
+            q = url + "?" + urllib.parse.urlencode({"name": name, "type": rtype})
+            return http_json(q, headers=h, timeout=10), urllib.parse.urlsplit(url).hostname
+        except Exception as e:
+            last = e
+    raise RuntimeError("DNS-over-HTTPS failed: %s" % last)
+
+
+def cmd_dns(a):
+    """Real DNS lookups via DNS-over-HTTPS (plus the local resolver's view)."""
+    name = a.name.strip().rstrip(".")
+    try:
+        ip = ipaddress.ip_address(name)
+        name = ip.reverse_pointer
+        types = ["PTR"]
+    except ValueError:
+        types = [t.upper() for t in a.type] if a.type else ["A", "AAAA", "CNAME", "MX", "NS", "TXT"]
+    header("DNS %s" % name)
+    try:
+        lip, dt = resolve(a.name)
+        kv("local resolver", "%s  %s" % (lip, dim("(placeholder, %s)" % ms(dt)) if is_placeholder(lip)
+                                         else dim(ms(dt))))
+    except OSError as e:
+        kv("local resolver", red(str(e)))
+    for t in types:
+        t0 = time.perf_counter()
+        try:
+            j, server = doh_query(name, t)
+        except Exception as e:
+            kv(t, red(str(e)))
+            continue
+        dt = time.perf_counter() - t0
+        status = j.get("Status", 0)
+        answers = [x for x in j.get("Answer", []) if RTYPES.get(x.get("type")) == t or t == "ANY"]
+        if status != 0:
+            kv(t, red(RCODES.get(status, "rcode %s" % status)))
+            continue
+        if not answers:
+            kv(t, dim("(none)"))
+            continue
+        for i, ans in enumerate(answers):
+            ttl = dim("ttl %ss" % ans.get("TTL", "?"))
+            kv(t if i == 0 else "", "%s  %s" % (ans.get("data", ""), ttl))
+    print()
+    note("Answers come from DNS-over-HTTPS (%s) because UDP port 53 can't leave the browser."
+         % ", ".join(urllib.parse.urlsplit(u).hostname for u, _ in DOH))
+
+
+# ── HTTP ─────────────────────────────────────────────────────────────────────
+
+def http_probe(url, method="GET", insecure=False, timeout=15, max_body=50 * 1024 * 1024):
+    u = urllib.parse.urlsplit(url if "://" in url else "https://" + url)
+    if u.scheme not in ("http", "https"):
+        raise ValueError("only http:// and https:// URLs")
+    host = u.hostname
+    port = u.port or (443 if u.scheme == "https" else 80)
+    path = (u.path or "/") + ("?" + u.query if u.query else "")
+    r = {"url": urllib.parse.urlunsplit(u), "host": host, "port": port}
+    t0 = time.perf_counter()
+    ip, _ = resolve(host)
+    t_dns = time.perf_counter()
+    s = socket.create_connection((ip, port), timeout=timeout)
+    t_conn = time.perf_counter()
+    t_tls = t_conn
+    try:
+        if u.scheme == "https":
+            ctx = tls_context(not insecure)
+            ctx.set_alpn_protocols(["http/1.1"])
+            s = ctx.wrap_socket(s, server_hostname=host)
+            r["tls"] = "%s %s" % (s.version(), s.cipher()[0])
+        t_tls = time.perf_counter()
+        req = ("%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\n"
+               "Accept-Encoding: identity\r\nConnection: close\r\n\r\n" % (method, path, host, UA))
+        s.sendall(req.encode())
+        buf = b""
+        t_first = None
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            if t_first is None:
+                t_first = time.perf_counter()
+            buf += chunk
+        head, _, body = buf.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        status_line = lines[0]
+        headers = []
+        for l in lines[1:]:
+            k, _, v = l.partition(":")
+            headers.append((k.strip(), v.strip()))
+        hmap = {k.lower(): v for k, v in headers}
+        size = len(body)
+        clen = int(hmap["content-length"]) if hmap.get("content-length", "").isdigit() else None
+        if method != "HEAD" and not status_line.split(" ")[1:2] == ["304"]:
+            while size < max_body and (clen is None or size < clen):
+                if hmap.get("transfer-encoding", "").lower() == "chunked" and body.endswith(b"0\r\n\r\n"):
+                    break
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                body = chunk[-8:]
+        t_end = time.perf_counter()
+    finally:
+        s.close()
+    t_first = t_first or t_end
+    r.update(status=status_line, headers=headers, size=size, ip=ip, phases=[
+        ("DNS lookup", t_dns - t0), ("TCP connect", t_conn - t_dns),
+        ("TLS handshake", (t_tls - t_conn) if u.scheme == "https" else None),
+        ("Server wait", t_first - t_tls), ("Download", t_end - t_first)], total=t_end - t0)
+    return r
+
+
+def cmd_http(a):
+    """HTTP(S) request with a timing waterfall, headers and redirects."""
+    url = a.url
+    for hop in range(a.max_redirects + 1):
+        try:
+            r = http_probe(url, "HEAD" if a.head else "GET", a.insecure, a.timeout)
+        except ssl.SSLCertVerificationError as e:
+            fail("certificate problem: %s  (try --insecure, or 'ux tls')" % e.verify_message)
+        except (OSError, ValueError) as e:
+            fail("%s: %s" % (url, e))
+        code = r["status"].split(" ")[1] if " " in r["status"] else "?"
+        col = green if code.startswith("2") else yellow if code.startswith("3") else red
+        header("%s %s" % ("GET" if not a.head else "HEAD", r["url"]))
+        kv("status", col(bold(r["status"])))
+        kv("server", "%s:%d %s" % (r["ip"], r["port"], dim("(placeholder)") if is_placeholder(r["ip"]) else ""))
+        if r.get("tls"):
+            kv("tls", r["tls"])
+        kv("body", human_bytes(r["size"]))
+        print()
+        vals = [p[1] for p in r["phases"] if p[1] is not None]
+        vmax = max(vals) if vals else 1
+        offset = 0.0
+        width = max(10, term_width() - 40)
+        for name, t in r["phases"]:
+            if t is None:
+                continue
+            lead = int(offset / r["total"] * width) if r["total"] else 0
+            span = bar(t, r["total"], width)
+            print("  %-14s %9s  %s%s" % (name, ms(t), " " * lead, cyan(span)))
+            offset += t
+        print("  %-14s %9s" % (bold("Total"), bold(ms(r["total"]))))
+        if not a.quiet:
+            print()
+            for k, v in r["headers"]:
+                print("  %s %s" % (dim(k + ":"), v[:term_width() - len(k) - 4]))
+        loc = dict((k.lower(), v) for k, v in r["headers"]).get("location")
+        if code.startswith("3") and loc and not a.no_follow and hop < a.max_redirects:
+            url = urllib.parse.urljoin(r["url"], loc)
+            print()
+            print("  %s %s" % (yellow("redirect " + ARROW), url))
+            continue
+        break
+
+
+# ── TLS certificate ──────────────────────────────────────────────────────────
+
+def _name(rdns):
+    d = {}
+    for rdn in rdns or ():
+        for k, v in rdn:
+            d[k] = v
+    return d
+
+
+def cmd_tls(a):
+    """Inspect a server's TLS certificate, protocol and cipher."""
+    host, port = split_hostport(a.host, 443)
+    header("TLS %s:%d" % (host, port))
+    verified, reason = True, ""
+    try:
+        s = socket.create_connection((host, port), timeout=a.timeout)
+    except OSError as e:
+        fail("connect failed: %s" % e)
+    try:
+        ctx = tls_context(True)
+        ctx.set_alpn_protocols(["h2", "http/1.1"])
+        t0 = time.perf_counter()
+        ss = ctx.wrap_socket(s, server_hostname=host)
+    except ssl.SSLCertVerificationError as e:
+        verified, reason = False, e.verify_message
+        s.close()
+        s = socket.create_connection((host, port), timeout=a.timeout)
+        ctx = tls_context(False)
+        t0 = time.perf_counter()
+        ss = ctx.wrap_socket(s, server_hostname=host)
+    except ssl.SSLError as e:
+        fail("TLS handshake failed: %s" % e)
+    hs = time.perf_counter() - t0
+    cert = ss.getpeercert() if verified else {}
+    der = ss.getpeercert(binary_form=True)
+    kv("protocol", "%s  %s" % (ss.version(), dim("handshake %s" % ms(hs))))
+    kv("cipher", "%s (%s bits)" % (ss.cipher()[0], ss.cipher()[2]))
+    kv("ALPN", ss.selected_alpn_protocol() or dim("none"))
+    kv("verified", green("%s yes - trusted chain, name matches" % OK) if verified
+       else red("%s NO - %s" % (BAD, reason)))
+    ss.close()
+    if not cert and der and shutil.which("openssl"):
+        pem = ssl.DER_cert_to_PEM_cert(der)
+        out = subprocess.run(["openssl", "x509", "-noout", "-subject", "-issuer", "-dates",
+                              "-ext", "subjectAltName"], input=pem, capture_output=True, text=True).stdout
+        print()
+        for line in out.splitlines():
+            print("  " + line.strip())
+        return
+    if not cert:
+        note("(install openssl to see details of an untrusted certificate)")
+        return
+    subj, iss = _name(cert.get("subject")), _name(cert.get("issuer"))
+    kv("subject", subj.get("commonName", "?"))
+    kv("issuer", " / ".join(x for x in (iss.get("organizationName"), iss.get("commonName")) if x))
+    sans = [v for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+    if sans:
+        shown = ", ".join(sans[:8]) + (dim(" +%d more" % (len(sans) - 8)) if len(sans) > 8 else "")
+        kv("names", shown)
+    nb = ssl.cert_time_to_seconds(cert["notBefore"])
+    na = ssl.cert_time_to_seconds(cert["notAfter"])
+    days = (na - time.time()) / 86400
+    kv("valid from", time.strftime("%Y-%m-%d", time.gmtime(nb)))
+    col = green if days > 30 else yellow if days > 7 else red
+    kv("valid until", "%s  %s" % (time.strftime("%Y-%m-%d", time.gmtime(na)), col("(%d days left)" % days)))
+    kv("serial", cert.get("serialNumber", "?"))
+    # lifetime bar
+    life = na - nb
+    used = min(1, max(0, (time.time() - nb) / life)) if life > 0 else 1
+    w = max(10, term_width() - 26)
+    print("  %s [%s%s]" % (dim("lifetime".ljust(18)), col(BAR * int(used * w)), dim("." * (w - int(used * w)))))
+
+
+# ── Port scan ────────────────────────────────────────────────────────────────
+
+SERVICES = {21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http", 110: "pop3",
+            143: "imap", 443: "https", 445: "smb", 465: "smtps", 587: "submission", 993: "imaps",
+            995: "pop3s", 1433: "mssql", 1883: "mqtt", 2222: "ssh-alt", 3000: "dev-http",
+            3306: "mysql", 3389: "rdp", 5000: "dev-http", 5432: "postgres", 5672: "amqp",
+            5900: "vnc", 6379: "redis", 6667: "irc", 8000: "http-alt", 8080: "http-proxy",
+            8443: "https-alt", 8883: "mqtts", 9000: "http-alt", 9200: "elasticsearch",
+            11211: "memcached", 27017: "mongodb"}
+
+
+def parse_ports(spec):
+    ports = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            ports.update(range(int(lo), int(hi) + 1))
+        else:
+            ports.add(int(part))
+    bad = [p for p in ports if not 0 < p < 65536]
+    if bad:
+        raise ValueError("bad port %d" % bad[0])
+    return sorted(ports)
+
+
+def scan_port(host, port, timeout):
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+    except socket.timeout:
+        return "filtered", ""
+    except OSError:
+        return "closed", ""
+    try:
+        s.settimeout(min(1.5, timeout))
+        data = s.recv(160)
+        if not data:
+            return "closed", ""  # accepted locally, then the proxy reported failure
+        return "open", data.decode("utf-8", "replace").strip().splitlines()[0][:60] if data.strip() else ""
+    except socket.timeout:
+        return "open", ""
+    except OSError:
+        return "closed", ""
+    finally:
+        s.close()
+
+
+def cmd_scan(a):
+    """TCP port scanner (connect scan) - only scan hosts you're allowed to."""
+    try:
+        ports = parse_ports(a.ports) if a.ports else sorted(SERVICES)
+    except ValueError as e:
+        fail(str(e))
+    if len(ports) > 4096:
+        fail("that's %d ports; limit is 4096 per run" % len(ports))
+    host, _ = split_hostport(a.host, 0)
+    header("Scanning %s - %d TCP ports" % (host, len(ports)))
+    found = []
+    done = 0
+    lock = threading.Lock()
+
+    def work(p):
+        nonlocal done
+        st = scan_port(host, p, a.timeout)
+        with lock:
+            done += 1
+            if sys.stdout.isatty():
+                sys.stdout.write("\r  %d/%d probed" % (done, len(ports)))
+                sys.stdout.flush()
+        return p, st
+
+    with ThreadPoolExecutor(max_workers=a.workers) as ex:
+        results = list(ex.map(work, ports))
+    if sys.stdout.isatty():
+        sys.stdout.write("\r" + " " * 30 + "\r")
+    for p, (state, banner) in results:
+        if state == "open" or a.all:
+            col = green if state == "open" else dim
+            print("  %-7s %-10s %-14s %s" % (col("%d/tcp" % p), col(state),
+                                             SERVICES.get(p, ""), dim(banner)))
+            if state == "open":
+                found.append(p)
+    print()
+    print("  %s open, %d closed/filtered" % (bold(str(len(found))), len(ports) - len(found)))
+    if found and len(found) == len(ports) and len(ports) > 3:
+        note("Every port looks open: the proxy may be accepting connections on the target's "
+             "behalf. Treat these results as unreliable for this host.")
+
+
+# ── Speed test ───────────────────────────────────────────────────────────────
+
+def cmd_speed(a):
+    """Download/upload throughput test (via speed.cloudflare.com)."""
+    host = "speed.cloudflare.com"
+    header("Speed test %s %s" % (ARROW, host))
+    lat = [probe_rtt(host, 443) for _ in range(5)]
+    good = sorted(rtt_of(r) for r in lat if not r["error"])
+    if not good:
+        fail("cannot reach %s (%s)" % (host, lat[0]["error"]))
+    kv("latency", "%s  %s" % (bold(ms(statistics.median(good))),
+                              dim("jitter %s" % ms(statistics.pstdev(good) if len(good) > 1 else 0))))
+
+    def progress(label, nbytes, elapsed, total):
+        if not sys.stdout.isatty():
+            return
+        w = max(10, term_width() - 44)
+        frac = min(1, nbytes / total)
+        sys.stdout.write("\r  %s %-8s [%s%s] %7.1f Mbit/s" % (
+            dim(label.ljust(16)), human_bytes(nbytes), cyan(BAR * int(frac * w)),
+            " " * (w - int(frac * w)), mbps(nbytes, elapsed)))
+        sys.stdout.flush()
+
+    total = int(a.mb * 1e6)
+    req = urllib.request.Request("https://%s/__down?bytes=%d" % (host, total), headers={"User-Agent": UA})
+    try:
+        t0 = time.perf_counter()
+        got = 0
+        with urllib.request.urlopen(req, timeout=30, context=tls_context()) as r:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+                progress("download", got, time.perf_counter() - t0, total)
+        dl = mbps(got, time.perf_counter() - t0)
+        print("\r  %s %s%s" % (dim("download".ljust(16)), bold(green("%.1f Mbit/s" % dl)), " " * 40))
+    except Exception as e:
+        print("\r  %s %s" % (dim("download".ljust(16)), red(str(e))))
+    if a.no_upload:
+        return
+    up_total = int(a.mb * 1e6 / 2)
+    try:
+        payload = bytes(up_total)
+        req = urllib.request.Request("https://%s/__up" % host, data=payload, method="POST",
+                                     headers={"User-Agent": UA, "Content-Type": "application/octet-stream"})
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=60, context=tls_context()) as r:
+            r.read()
+        ul = mbps(up_total, time.perf_counter() - t0)
+        print("  %s %s" % (dim("upload".ljust(16)), bold(green("%.1f Mbit/s" % ul))))
+    except Exception as e:
+        print("  %s %s" % (dim("upload".ljust(16)), red(str(e))))
+    note("Measures VM -> browser -> Wisp proxy -> Cloudflare. TLS runs on the emulated CPU, "
+         "so very fast links may be capped by the VM, not the network.")
+
+
+# ── WHOIS ────────────────────────────────────────────────────────────────────
+
+WHOIS_KEYS = re.compile(r"^\s*(domain name|registrar|registrar url|creation date|created|"
+                        r"updated date|registry expiry date|expir\w* date|name server|nserver|"
+                        r"domain status|status|registrant (organization|country)|orgname|"
+                        r"org-name|organization|netrange|inetnum|cidr|netname|country|"
+                        r"originas|origin|descr|abuse-mailbox|orgabuseemail)\s*:", re.I)
+
+
+def whois_query(server, query, timeout=12):
+    s = socket.create_connection((server, 43), timeout=timeout)
+    try:
+        s.sendall((query + "\r\n").encode())
+        chunks = []
+        while True:
+            try:
+                c = s.recv(65536)
+            except socket.timeout:
+                break
+            if not c:
+                break
+            chunks.append(c)
+        return b"".join(chunks).decode("utf-8", "replace")
+    finally:
+        s.close()
+
+
+def cmd_whois(a):
+    """WHOIS lookup for a domain or IP (follows registry referrals)."""
+    q = a.query.strip()
+    header("WHOIS %s" % q)
+    server = "whois.iana.org"
+    text = ""
+    for _ in range(3):
+        try:
+            text = whois_query(server, q)
+        except OSError as e:
+            fail("%s: %s" % (server, e))
+        m = re.search(r"^(?:refer|whois|ReferralServer):\s*(?:whois://)?(\S+)", text, re.I | re.M)
+        nxt = m.group(1).strip() if m else None
+        if not nxt or nxt == server:
+            break
+        server = nxt
+    kv("server", server)
+    print()
+    seen = set()
+    for line in text.splitlines():
+        if a.full or WHOIS_KEYS.match(line):
+            if line in seen and not a.full:
+                continue
+            seen.add(line)
+            print("  " + line.strip())
+    if not a.full:
+        note("Summary only - add --full for the whole record.")
+
+
+# ── Connectivity check ───────────────────────────────────────────────────────
+
+CHECK_TARGETS = (("Cloudflare", "cloudflare.com", 443), ("Google", "www.google.com", 443),
+                 ("GitHub", "github.com", 443), ("Wikipedia", "en.wikipedia.org", 443),
+                 ("Alpine pkgs", "dl-cdn.alpinelinux.org", 443), ("Debian pkgs", "deb.debian.org", 80),
+                 ("PyPI", "pypi.org", 443), ("npm", "registry.npmjs.org", 443))
+
+
+def cmd_check(a):
+    """One-shot internet health check against well-known services."""
+    header("Connectivity check")
+    gw, dev = default_gateway()
+    steps = []
+    steps.append(("interface", bool(dev), dev or "no default route"))
+    if gw:
+        icmp = system_ping(gw)
+        steps.append(("gateway", bool(icmp), "%s %s" % (gw, ms(icmp[0]) if icmp else "no ICMP reply")))
+    mode, detail = dns_mode()
+    steps.append(("local DNS", mode != "broken", "%s (%s)" % (mode, detail)))
+    for name, ok, detail in steps:
+        print("  %s %-12s %s" % (green(OK) if ok else red(BAD), name, dim(detail)))
+    print()
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        res = list(ex.map(lambda t: (t, probe_rtt(t[1], t[2], timeout=8)), CHECK_TARGETS))
+    vals = [rtt_of(r) for _, r in res if not r["error"]]
+    vmax = max(vals) if vals else 1
+    w = max(10, term_width() - 46)
+    for (name, host, port), r in res:
+        if r["error"]:
+            print("  %s %-12s %-24s %s" % (red(BAD), name, dim(host[:24]), red(r["error"])))
+        else:
+            t = rtt_of(r)
+            col = green if t < 0.15 else yellow if t < 0.4 else red
+            print("  %s %-12s %-24s %8s %s" % (green(OK), name, dim(host[:24]), ms(t), col(bar(t, vmax, w))))
+    t0 = time.perf_counter()
+    try:
+        j, srv = doh_query("example.com", "A")
+        print("  %s %-12s %-24s %8s" % (green(OK), "DNS (DoH)", dim(srv), ms(time.perf_counter() - t0)))
+    except Exception as e:
+        print("  %s %-12s %s" % (red(BAD), "DNS (DoH)", red(str(e))))
+    print()
+    okc = len(vals)
+    verdict = (green("Online - everything reachable") if okc == len(CHECK_TARGETS) else
+               yellow("Partly online - %d/%d reachable" % (okc, len(CHECK_TARGETS))) if okc else
+               red("Offline - nothing reachable (is the network on? unkernel ?net=0 disables it)"))
+    print("  " + bold(verdict))
+
+
+# ── Sockets / interface monitor / ipcalc ─────────────────────────────────────
+
+TCP_STATES = {"01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV", "04": "FIN_WAIT1",
+              "05": "FIN_WAIT2", "06": "TIME_WAIT", "07": "CLOSE", "08": "CLOSE_WAIT",
+              "09": "LAST_ACK", "0A": "LISTEN", "0B": "CLOSING"}
+
+
+def _hexaddr(s):
+    ip, port = s.split(":")
+    return "%s:%d" % (socket.inet_ntoa(struct.pack("<L", int(ip, 16))), int(port, 16))
+
+
+def _inode_procs():
+    m = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            comm = _read("/proc/%s/comm" % pid)
+            for fd in os.listdir("/proc/%s/fd" % pid):
+                link = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+                if link.startswith("socket:["):
+                    m[link[8:-1]] = "%s/%s" % (pid, comm)
+        except OSError:
+            continue
+    return m
+
+
+def cmd_conns(a):
+    """List open TCP/UDP sockets (like netstat/ss)."""
+    procs = _inode_procs()
+    header("Sockets")
+    print("  %-5s %-22s %-22s %-12s %s" % ("proto", "local", "remote", "state", "process"))
+    n = 0
+    for proto in ("tcp", "udp"):
+        for line in _read("/proc/net/" + proto).splitlines()[1:]:
+            f = line.split()
+            if len(f) < 10:
+                continue
+            state = TCP_STATES.get(f[3], f[3]) if proto == "tcp" else ("LISTEN" if f[3] == "07" else "-")
+            if a.listening and state != "LISTEN":
+                continue
+            col = green if state == "ESTABLISHED" else cyan if state == "LISTEN" else dim
+            print("  %-5s %-22s %-22s %-12s %s" % (proto, _hexaddr(f[1]), _hexaddr(f[2]),
+                                                   col(state), dim(procs.get(f[9], ""))))
+            n += 1
+    if not n:
+        print(dim("  (no sockets)"))
+
+
+def cmd_ifstat(a):
+    """Live interface bandwidth monitor with sparklines (Ctrl-C to stop)."""
+    hist = {}
+    prev = {i["name"]: i for i in interfaces()}
+    tprev = time.time()
+    try:
+        while True:
+            time.sleep(a.interval)
+            now = {i["name"]: i for i in interfaces()}
+            t = time.time()
+            dt = max(1e-6, t - tprev)
+            out = ["\033[H\033[2J" if COLOR else "",
+                   bold(cyan("ux ifstat")) + dim("  every %.1fs  Ctrl-C to stop" % a.interval), ""]
+            for name, i in now.items():
+                if name not in prev:
+                    continue
+                rx = (i["rx"] - prev[name]["rx"]) / dt
+                tx = (i["tx"] - prev[name]["tx"]) / dt
+                h = hist.setdefault(name, (deque(maxlen=48), deque(maxlen=48)))
+                h[0].append(rx)
+                h[1].append(tx)
+                peak = max(max(h[0]), max(h[1]), 1)
+                spark = lambda d: "".join(SPARKS[min(7, int(v / peak * 7.999))] for v in d)
+                out.append("  %s  %s" % (bold(name.ljust(6)), dim(i["ip"] or "")))
+                out.append("    rx %10s/s  %s" % (human_bytes(rx), green(spark(h[0]))))
+                out.append("    tx %10s/s  %s" % (human_bytes(tx), cyan(spark(h[1]))))
+                out.append(dim("    total rx %s  tx %s" % (human_bytes(i["rx"]), human_bytes(i["tx"]))))
+                out.append("")
+            sys.stdout.write("\n".join(out) + "\n")
+            sys.stdout.flush()
+            prev, tprev = now, t
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_ipcalc(a):
+    """Subnet calculator (IPv4/IPv6)."""
+    try:
+        iface = ipaddress.ip_interface(a.cidr.strip())
+    except ValueError as e:
+        fail(str(e))
+    net = iface.network
+    header("ipcalc %s" % a.cidr)
+    kv("address", str(iface.ip))
+    kv("network", "%s/%d" % (net.network_address, net.prefixlen))
+    kv("netmask", str(net.netmask))
+    if net.version == 4:
+        kv("wildcard", str(net.hostmask))
+        kv("broadcast", str(net.broadcast_address))
+        hosts = net.num_addresses - 2 if net.prefixlen < 31 else net.num_addresses
+        first = net.network_address + (1 if net.prefixlen < 31 else 0)
+        last = net.broadcast_address - (1 if net.prefixlen < 31 else 0)
+        kv("host range", "%s - %s" % (first, last))
+        kv("usable hosts", "{:,}".format(hosts))
+        b = "".join(format(x, "08b") for x in iface.ip.packed)
+        bits = ".".join(b[i:i + 8] for i in range(0, 32, 8))
+        kv("binary", green(bits[:net.prefixlen + net.prefixlen // 8]) + dim(bits[net.prefixlen + net.prefixlen // 8:]))
+    else:
+        kv("addresses", "{:,}".format(net.num_addresses))
+    kinds = [k for k in ("private", "global", "loopback", "link_local", "multicast", "reserved")
+             if getattr(iface.ip, "is_" + k, False)]
+    kv("type", ", ".join(kinds) or "-")
+    if iface.ip in PLACEHOLDER_NET:
+        note("198.18.0.0/15 is reserved for benchmarking; unkernel uses it for placeholder DNS answers.")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Games (original, built-in, curses)
+# ════════════════════════════════════════════════════════════════════════════
+
+def scores_load():
+    try:
+        with open(os.path.join(DATA_DIR, "scores.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def score_submit(game, score):
+    s = scores_load()
+    best = s.get(game, 0)
+    if score > best:
+        s[game] = score
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(os.path.join(DATA_DIR, "scores.json"), "w") as f:
+                json.dump(s, f)
+        except OSError:
+            pass
+    return max(best, score)
+
+
+def _colors():
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED,
+                               curses.COLOR_CYAN, curses.COLOR_MAGENTA, curses.COLOR_BLUE,
+                               curses.COLOR_WHITE), 1):
+            curses.init_pair(i, c, -1)
+    except curses.error:
+        pass
+
+
+def cp(n, extra=0):
+    try:
+        return curses.color_pair(n) | extra
+    except curses.error:
+        return extra
+
+
+def put(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    if x < 0:
+        text = text[-x:]
+        x = 0
+    text = text[:max(0, w - x - (1 if y == h - 1 else 0))]
+    try:
+        win.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+def center_msg(scr, lines, attr=0):
+    h, w = scr.getmaxyx()
+    top = max(0, h // 2 - len(lines) // 2)
+    for i, l in enumerate(lines):
+        put(scr, top + i, max(0, (w - len(l)) // 2), l, attr)
+
+
+_ESC_SEQ = {"A": curses.KEY_UP, "B": curses.KEY_DOWN, "C": curses.KEY_RIGHT, "D": curses.KEY_LEFT,
+            "H": curses.KEY_HOME, "F": curses.KEY_END, "5~": curses.KEY_PPAGE, "6~": curses.KEY_NPAGE,
+            "1~": curses.KEY_HOME, "4~": curses.KEY_END, "Z": curses.KEY_BTAB, "3~": curses.KEY_DC}
+
+
+def read_key(win, wide=True, after=-1):
+    """
+    get_wch/getch that also decodes raw escape sequences. ncurses only maps the
+    arrow form its terminfo names (ESC O A for xterm); some web terminals send
+    ESC [ A regardless, so both are accepted here.
+    """
+    ch = win.get_wch() if wide else win.getch()
+    if ch not in ("\x1b", 27):
+        return ch
+    win.timeout(0)
+    seq = ""
+    try:
+        for _ in range(6):
+            try:
+                c = win.get_wch()
+            except curses.error:
+                time.sleep(0.004)
+                try:
+                    c = win.get_wch()
+                except curses.error:
+                    break
+            c = c if isinstance(c, str) else ""
+            seq += c
+            if len(seq) >= 2 and (seq[-1].isalpha() or seq[-1] == "~"):
+                break
+    finally:
+        win.timeout(after)  # restore the caller's blocking mode
+    if seq[:1] in ("[", "O") and seq[1:] in _ESC_SEQ:
+        return _ESC_SEQ[seq[1:]]
+    if seq:
+        return -1  # unknown sequence: swallow it
+    return "\x1b" if wide else 27
+
+
+DIRS = {curses.KEY_UP: (-1, 0), curses.KEY_DOWN: (1, 0), curses.KEY_LEFT: (0, -1), curses.KEY_RIGHT: (0, 1),
+        ord("w"): (-1, 0), ord("s"): (1, 0), ord("a"): (0, -1), ord("d"): (0, 1),
+        ord("k"): (-1, 0), ord("j"): (1, 0), ord("h"): (0, -1), ord("l"): (0, 1)}
+
+
+def game_snake(scr):
+    curses.curs_set(0)
+    _colors()
+    scr.nodelay(True)
+    while True:
+        H, W = scr.getmaxyx()
+        rows, cols = min(H - 4, 20), min((W - 4) // 2, 32)
+        if rows < 8 or cols < 12:
+            scr.erase()
+            center_msg(scr, ["Terminal too small for Snake", "(need 30x12)  q to quit"])
+            scr.refresh()
+            if read_key(scr, False, after=0) in (ord("q"), 27):
+                return
+            time.sleep(0.2)
+            continue
+        oy, ox = (H - rows - 2) // 2 + 1, (W - cols * 2 - 2) // 2
+        snake = deque([(rows // 2, cols // 2 - i) for i in range(3)])
+        d = (0, 1)
+        pending = deque()
+        food = None
+        score, paused, alive = 0, False, True
+
+        def place():
+            while True:
+                f = (random.randrange(rows), random.randrange(cols))
+                if f not in snake:
+                    return f
+
+        food = place()
+        tick = 0.14
+        last = time.time()
+        while alive:
+            ch = read_key(scr, False, after=0)
+            while ch != -1:
+                if ch in (ord("q"), 27):
+                    return
+                if ch in (ord("p"), ord(" ")):
+                    paused = not paused
+                if ch == curses.KEY_RESIZE:
+                    break
+                if ch in DIRS and len(pending) < 3:
+                    pending.append(DIRS[ch])
+                ch = read_key(scr, False, after=0)
+            if ch == curses.KEY_RESIZE:
+                break
+            now = time.time()
+            if not paused and now - last >= tick:
+                last = now
+                while pending:
+                    nd = pending.popleft()
+                    if (nd[0] + d[0], nd[1] + d[1]) != (0, 0):
+                        d = nd
+                        break
+                hy, hx = snake[0][0] + d[0], snake[0][1] + d[1]
+                if not (0 <= hy < rows and 0 <= hx < cols) or (hy, hx) in list(snake)[:-1]:
+                    alive = False
+                else:
+                    snake.appendleft((hy, hx))
+                    if (hy, hx) == food:
+                        score += 10
+                        tick = max(0.05, tick * 0.96)
+                        food = place()
+                    else:
+                        snake.pop()
+            scr.erase()
+            best = max(scores_load().get("snake", 0), score)
+            put(scr, oy - 1, ox, " SNAKE  score %d  best %d " % (score, best), cp(2, curses.A_BOLD))
+            put(scr, oy - 1, ox + cols * 2 - 20, "p pause  q quit", curses.A_DIM)
+            win = scr.derwin(rows + 2, cols * 2 + 2, oy, ox)
+            win.box()
+            for i, (y, x) in enumerate(snake):
+                put(win, y + 1, x * 2 + 1, "  ", cp(2 if i == 0 else 1, curses.A_REVERSE))
+            put(win, food[0] + 1, food[1] * 2 + 1, "()", cp(3, curses.A_BOLD))
+            if paused:
+                put(win, rows // 2 + 1, cols - 3, "PAUSED", curses.A_BOLD)
+            scr.refresh()
+            time.sleep(0.01)
+        if alive:
+            continue  # resized
+        best = score_submit("snake", score)
+        scr.nodelay(False)
+        center_msg(scr, ["  GAME OVER  ", "  score %d   best %d  " % (score, best), "",
+                         "  r: again   q: quit  "], curses.A_BOLD)
+        scr.refresh()
+        while True:
+            ch = read_key(scr, False)
+            if ch in (ord("q"), 27):
+                return
+            if ch == ord("r"):
+                scr.nodelay(True)
+                break
+
+
+def game_mines(scr):
+    curses.curs_set(0)
+    _colors()
+    levels = [("easy", 9, 9, 10), ("medium", 16, 16, 40), ("hard", 16, 30, 99)]
+    H, W = scr.getmaxyx()
+    scr.erase()
+    center_msg(scr, ["M I N E S", "", "1  easy    9x9, 10 mines", "2  medium  16x16, 40 mines",
+                     "3  hard    16x30, 99 mines", "", "q  quit"], curses.A_BOLD)
+    scr.refresh()
+    while True:
+        ch = read_key(scr, False)
+        if ch in (ord("q"), 27):
+            return
+        if ch in (ord("1"), ord("2"), ord("3")):
+            name, R, C, N = levels[ch - ord("1")]
+            break
+    while True:
+        H, W = scr.getmaxyx()
+        R2, C2 = min(R, H - 5), min(C, (W - 4) // 3)
+        N2 = min(N, max(1, R2 * C2 // 6)) if (R2, C2) != (R, C) else N
+        mine = set()
+        shown = [[False] * C2 for _ in range(R2)]
+        flag = [[False] * C2 for _ in range(R2)]
+        cy, cx = R2 // 2, C2 // 2
+        started, over, won, over_t = None, False, False, 0.0
+
+        def nbrs(y, x):
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if (dy or dx) and 0 <= y + dy < R2 and 0 <= x + dx < C2:
+                        yield y + dy, x + dx
+
+        def count(y, x):
+            return sum((n in mine) for n in nbrs(y, x))
+
+        def reveal(y, x):
+            stack = [(y, x)]
+            while stack:
+                y, x = stack.pop()
+                if shown[y][x] or flag[y][x]:
+                    continue
+                shown[y][x] = True
+                if (y, x) not in mine and count(y, x) == 0:
+                    stack.extend(nbrs(y, x))
+
+        numcol = {1: 4, 2: 1, 3: 3, 4: 6, 5: 5, 6: 4, 7: 7, 8: 7}
+        while True:
+            scr.erase()
+            oy, ox = max(2, (H - R2 - 2) // 2), max(0, (W - C2 * 3 - 2) // 2)
+            elapsed = int(time.time() - started) if started and not over else (
+                int(over_t - started) if started else 0)
+            flags = sum(map(sum, flag))
+            put(scr, oy - 2, ox, " MINES %s   mines %d   flags %d   time %ds " % (name, N2, flags, elapsed),
+                cp(2, curses.A_BOLD))
+            put(scr, oy - 1, ox, "arrows move  space dig  f flag  r new  q quit", curses.A_DIM)
+            win = scr.derwin(R2 + 2, C2 * 3 + 2, oy, ox)
+            win.box()
+            for y in range(R2):
+                for x in range(C2):
+                    a = curses.A_REVERSE if (y, x) == (cy, cx) else 0
+                    if shown[y][x] or (over and (y, x) in mine):
+                        if (y, x) in mine:
+                            put(win, y + 1, x * 3 + 1, " * ", cp(3, curses.A_BOLD | a))
+                        else:
+                            n = count(y, x)
+                            put(win, y + 1, x * 3 + 1, " %s " % (n or " "),
+                                cp(numcol.get(n, 7), curses.A_BOLD | a) if n else a)
+                    elif flag[y][x]:
+                        put(win, y + 1, x * 3 + 1, " F ", cp(2, curses.A_BOLD | a))
+                    else:
+                        put(win, y + 1, x * 3 + 1, " . ", curses.A_DIM | a)
+            if over:
+                put(scr, oy + R2 + 2, ox, ("  YOU WIN! %ds  " % elapsed) if won else "  BOOM. r: new game  q: quit  ",
+                    cp(1 if won else 3, curses.A_BOLD | curses.A_REVERSE))
+            scr.refresh()
+            ch = read_key(scr, False)
+            if ch in (ord("q"), 27):
+                return
+            if ch == ord("r"):
+                break
+            if ch == curses.KEY_RESIZE:
+                H, W = scr.getmaxyx()
+                continue
+            if over:
+                continue
+            if ch in DIRS:
+                dy, dx = DIRS[ch]
+                cy, cx = (cy + dy) % R2, (cx + dx) % C2
+            elif ch in (ord("f"), ord("m")) and not shown[cy][cx]:
+                flag[cy][cx] = not flag[cy][cx]
+            elif ch in (ord(" "), 10, 13, curses.KEY_ENTER):
+                if not started:
+                    started = time.time()
+                    safe = {(cy, cx)} | set(nbrs(cy, cx))
+                    cells = [(y, x) for y in range(R2) for x in range(C2) if (y, x) not in safe]
+                    mine = set(random.sample(cells, min(N2, len(cells))))
+                targets = [(cy, cx)]
+                if shown[cy][cx]:  # chord
+                    if sum(flag[y][x] for y, x in nbrs(cy, cx)) == count(cy, cx):
+                        targets = [n for n in nbrs(cy, cx) if not flag[n[0]][n[1]]]
+                    else:
+                        targets = []
+                for y, x in targets:
+                    if flag[y][x]:
+                        continue
+                    if (y, x) in mine:
+                        over, won, over_t = True, False, time.time()
+                        break
+                    reveal(y, x)
+                if not over and all(shown[y][x] or (y, x) in mine for y in range(R2) for x in range(C2)):
+                    over, won, over_t = True, True, time.time()
+
+
+def game_merge(scr):
+    curses.curs_set(0)
+    _colors()
+    N = 4
+
+    def new_board():
+        b = [[0] * N for _ in range(N)]
+        add(b)
+        add(b)
+        return b
+
+    def add(b):
+        empty = [(y, x) for y in range(N) for x in range(N) if not b[y][x]]
+        if empty:
+            y, x = random.choice(empty)
+            b[y][x] = 4 if random.random() < 0.1 else 2
+
+    def slide_row(row):
+        tiles = [v for v in row if v]
+        out, gained, i = [], 0, 0
+        while i < len(tiles):
+            if i + 1 < len(tiles) and tiles[i] == tiles[i + 1]:
+                out.append(tiles[i] * 2)
+                gained += tiles[i] * 2
+                i += 2
+            else:
+                out.append(tiles[i])
+                i += 1
+        return out + [0] * (N - len(out)), gained
+
+    def move(b, d):
+        g = 0
+        nb = [r[:] for r in b]
+        for i in range(N):
+            if d in ("L", "R"):
+                line = nb[i][:] if d == "L" else nb[i][::-1]
+            else:
+                line = [nb[r][i] for r in range(N)]
+                line = line if d == "U" else line[::-1]
+            res, gained = slide_row(line)
+            g += gained
+            if d in ("R", "D"):
+                res = res[::-1]
+            for j in range(N):
+                if d in ("L", "R"):
+                    nb[i][j] = res[j]
+                else:
+                    nb[j][i] = res[j]
+        return nb, g
+
+    keymap = {curses.KEY_UP: "U", curses.KEY_DOWN: "D", curses.KEY_LEFT: "L", curses.KEY_RIGHT: "R",
+              ord("w"): "U", ord("s"): "D", ord("a"): "L", ord("d"): "R",
+              ord("k"): "U", ord("j"): "D", ord("h"): "L", ord("l"): "R"}
+    board, score, undo = new_board(), 0, None
+    palette = {2: 7, 4: 4, 8: 2, 16: 2, 32: 3, 64: 3, 128: 1, 256: 1, 512: 5, 1024: 5, 2048: 6}
+    while True:
+        H, W = scr.getmaxyx()
+        cw, chh = (7, 3) if W >= 34 and H >= 18 else (5, 1)
+        scr.erase()
+        bw, bh = N * cw + 1, N * (chh + 1) + 1
+        oy, ox = max(2, (H - bh) // 2), max(0, (W - bw) // 2)
+        best = max(scores_load().get("merge", 0), score)
+        put(scr, oy - 2, ox, " MERGE  score %d  best %d " % (score, best), cp(2, curses.A_BOLD))
+        put(scr, oy - 1, ox, "arrows slide  u undo  r new  q quit", curses.A_DIM)
+        if H < bh + 3 or W < bw:
+            center_msg(scr, ["Terminal too small", "q to quit"])
+        else:
+            for y in range(N + 1):
+                put(scr, oy + y * (chh + 1), ox, "+" + ("-" * (cw - 1) + "+") * N, curses.A_DIM)
+            for y in range(N):
+                for x in range(N):
+                    v = board[y][x]
+                    for r in range(chh):
+                        put(scr, oy + y * (chh + 1) + 1 + r, ox + x * cw, "|", curses.A_DIM)
+                        txt = str(v) if (v and r == chh // 2) else ""
+                        attr = cp(palette.get(v, 6), curses.A_BOLD | curses.A_REVERSE) if v else 0
+                        put(scr, oy + y * (chh + 1) + 1 + r, ox + x * cw + 1, txt.center(cw - 1), attr)
+                    for r in range(chh):
+                        put(scr, oy + y * (chh + 1) + 1 + r, ox + N * cw, "|", curses.A_DIM)
+        can = any(move(board, d)[0] != board for d in "UDLR")
+        if not can:
+            score_submit("merge", score)
+            put(scr, min(H - 1, oy + bh), ox, "  NO MOVES LEFT  r: new  q: quit  ",
+                cp(3, curses.A_BOLD | curses.A_REVERSE))
+        scr.refresh()
+        ch = read_key(scr, False)
+        if ch in (ord("q"), 27):
+            score_submit("merge", score)
+            return
+        if ch == ord("r"):
+            score_submit("merge", score)
+            board, score, undo = new_board(), 0, None
+        elif ch == ord("u") and undo:
+            board, score = undo
+            undo = None
+        elif ch in keymap and can:
+            nb, g = move(board, keymap[ch])
+            if nb != board:
+                undo = ([r[:] for r in board], score)
+                board, score = nb, score + g
+                add(board)
+
+
+GAMES = {"snake": game_snake, "mines": game_mines, "merge": game_merge}
+
+
+def cmd_game(a):
+    """Play a built-in game: snake, mines, merge."""
+    curses_wrapper(GAMES[a.name])
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Catalog
+# ════════════════════════════════════════════════════════════════════════════
+#
+# Item fields
+#   name, desc         shown in the list / detail pane
+#   kind               "builtin" (a ux subcommand) or "pkg" (a distro package)
+#   cmd                argv after "ux" (builtin) or the command to run (pkg)
+#   args               prompts: (label, default, flag) - flag None = positional,
+#                      a string like "-p" = passed as "-p VALUE" when not empty
+#   apk / apt          package names (pkg); bin = binary checked for "installed"
+#   pause              wait for Enter after it exits (for tools that print and quit)
+#   note               extra caveat shown in the detail pane
+
+def B(name, cmd, desc, args=(), pause=True, note=""):
+    return dict(kind="builtin", name=name, cmd=cmd, desc=desc, args=list(args), pause=pause, note=note)
+
+
+def P(name, desc, apk=None, apt=None, bin=None, cmd=None, args=(), pause=False, note=""):
+    bin = bin or name
+    return dict(kind="pkg", name=name, desc=desc, apk=apk, apt=apt, bin=bin,
+                cmd=cmd or [bin], args=list(args), pause=pause, note=note)
+
+
+WAN_NOTE = "unkernel's network is TCP-only through a Wisp proxy: no ICMP past the gateway, no UDP."
+
+CATALOG = [
+    ("Network Diagnostics", "Built-in tools that work within unkernel's browser network", [
+        B("Network overview", ["info"], "Interfaces, addresses, gateway, DNS mode and the public IP your traffic exits from."),
+        B("Connectivity check", ["check"], "One-shot health check: gateway, DNS, and latency bars to Google, GitHub, Cloudflare, package mirrors and more."),
+        B("Ping (TCP/TLS)", ["ping"], "Latency and loss to any host. Times a TLS handshake (443) or HTTP request (80), "
+          "which need a real round trip, since ICMP can't leave the browser.",
+          [("Host", "example.com", None), ("Port", "443", "-p"), ("Count (0 = forever)", "5", "-c")]),
+        B("Traceroute", ["trace"], "Shows your local path (VM, gateway, Wisp proxy, target) then a real hop-by-hop "
+          "traceroute from a Globalping probe on the internet.",
+          [("Host", "example.com", None), ("Probe location (city, country, ASN, or 'world')", "world", "--from")]),
+        B("MTR (traceroute + loss)", ["trace", "--mtr"], "Like Traceroute, with per-hop packet loss and latency stats from a remote probe.",
+          [("Host", "example.com", None), ("Probe location", "world", "--from")]),
+        B("World ping", ["world", "ping"], "Real ICMP ping to a target from several probes around the world, side by side.",
+          [("Target", "example.com", None), ("Locations (e.g. Europe, Japan, AS13335)", "world", "--from"),
+           ("Number of probes", "5", "--limit")]),
+        B("DNS lookup", ["dns"], "Real DNS answers (A, AAAA, MX, NS, TXT, CNAME, PTR...) over DNS-over-HTTPS, "
+          "next to what the local resolver says.",
+          [("Name or IP", "example.com", None), ("Record type (blank = common set)", "", "-t")]),
+        B("HTTP inspector", ["http"], "Fetch a URL and draw a timing waterfall (DNS, connect, TLS, server wait, download), "
+          "with status, headers and redirects.", [("URL", "https://example.com", None)]),
+        B("TLS certificate", ["tls"], "Certificate subject, issuer, names, expiry countdown, protocol, cipher and ALPN.",
+          [("Host[:port]", "example.com", None)]),
+        B("Port scanner", ["scan"], "Concurrent TCP connect scan of common ports or a range. Only scan hosts you own "
+          "or have permission to test.", [("Host", "scanme.nmap.org", None), ("Ports (blank = common)", "", "-p")]),
+        B("Speed test", ["speed"], "Download and upload throughput plus latency/jitter, using speed.cloudflare.com.",
+          [("Download size in MB", "10", "--mb")]),
+        B("WHOIS", ["whois"], "Who owns a domain or IP block: registrar, dates, name servers, network ranges.",
+          [("Domain or IP", "example.com", None)]),
+        B("Public IP", ["myip"], "The IP address and location the internet sees for you (the proxy's exit)."),
+        B("Open sockets", ["conns"], "TCP/UDP sockets in this VM and the processes that own them, like netstat."),
+        B("Bandwidth monitor", ["ifstat"], "Live per-interface rx/tx rates with sparkline graphs. Ctrl-C to stop.", pause=False),
+        B("Subnet calculator", ["ipcalc"], "Network, mask, broadcast, host range and binary view of a CIDR.",
+          [("Address/prefix", "192.168.1.10/24", None)]),
+    ]),
+    ("Network Tools", "Classic Linux network programs from the distro", [
+        P("curl", "Transfer data with URLs. The Swiss army knife of HTTP.", apk="curl", apt="curl",
+          cmd=["curl", "-sSI"], args=[("Arguments", "https://example.com", "")], pause=True),
+        P("nmap", "The network mapper. Use -sT (connect scan); raw SYN scans need raw sockets.",
+          apk="nmap", apt="nmap", cmd=["nmap", "-sT", "-Pn"], args=[("Target and options", "scanme.nmap.org", "")],
+          pause=True, note=WAN_NOTE),
+        P("dig", "DNS lookup utility (from bind-tools). Shows the local resolver's placeholder answers.",
+          apk="bind-tools", apt="dnsutils", args=[("Arguments", "example.com", "")], pause=True,
+          note="Inside unkernel, dig talks to the VM's own resolver; use 'DNS lookup' for real answers."),
+        P("netcat", "Read and write raw TCP connections.", apk="netcat-openbsd", apt="netcat-openbsd", bin="nc",
+          args=[("Arguments", "-zv example.com 443", "")], pause=True),
+        P("socat", "Bidirectional relay between sockets, files and processes.", apk="socat", apt="socat",
+          args=[("Arguments", "-V", "")], pause=True),
+        P("ssh", "OpenSSH client. Outbound SSH works through the proxy.", apk="openssh-client", apt="openssh-client",
+          args=[("user@host", "", "")]),
+        P("tcpdump", "Capture and inspect the VM's own packets on eth0.", apk="tcpdump", apt="tcpdump",
+          cmd=["sudo", "tcpdump", "-n", "-c", "50"], args=[("Filter (optional)", "", "")], pause=True),
+        P("iperf3", "Network throughput test against an iperf3 server you control (TCP mode).", apk="iperf3", apt="iperf3",
+          args=[("Arguments", "-c iperf.he.net", "")], pause=True, note="UDP mode (-u) won't work: " + WAN_NOTE),
+        P("mtr", "Combined traceroute/ping TUI. Inside unkernel it only sees the gateway; "
+          "see 'MTR' under Network Diagnostics.", apk="mtr", apt="mtr-tiny",
+          args=[("Host", "example.com", "")], note=WAN_NOTE),
+        P("traceroute", "Classic traceroute. Inside unkernel replies stop at the gateway.",
+          apk="busybox", apt="traceroute", args=[("Host", "example.com", "")], pause=True, note=WAN_NOTE),
+        P("whois", "WHOIS client.", apk="whois", apt="whois", args=[("Domain or IP", "example.com", "")], pause=True),
+        P("httpie", "Friendly HTTP client: http GET example.com", apk="httpie", apt="httpie", bin="http",
+          args=[("Arguments", "example.com", "")], pause=True),
+        P("iftop", "Live bandwidth by connection.", apk="iftop", apt="iftop", cmd=["sudo", "iftop"]),
+        P("nload", "Live incoming/outgoing traffic graphs.", apk="nload", apt="nload"),
+        P("openssl", "TLS toolkit: s_client, certificates, ciphers.", apk="openssl", apt="openssl",
+          args=[("Arguments", "s_client -connect example.com:443 -brief", "")], pause=True),
+        P("lynx", "Text-mode web browser.", apk="lynx", apt="lynx", args=[("URL", "https://lite.duckduckgo.com", "")]),
+        P("w3m", "Text-mode web browser with tables and tabs.", apk="w3m", apt="w3m",
+          args=[("URL", "https://en.wikipedia.org", "")]),
+    ]),
+    ("Games", "Play in the terminal", [
+        B("Snake", ["game", "snake"], "Eat, grow, don't bite yourself. Arrows/WASD, p to pause. Built in.", pause=False),
+        B("Mines", ["game", "mines"], "Find every safe cell without hitting a mine. Three difficulties. Built in.", pause=False),
+        B("Merge", ["game", "merge"], "Slide tiles and merge equal numbers to climb as high as you can. Built in.", pause=False),
+        P("nethack", "The classic roguelike dungeon crawl.", apk="nethack", apt="nethack-console"),
+        P("bastet", "Falling-blocks puzzle that picks the worst piece for you.", apk="bastet", apt="bastet"),
+        P("nsnake", "Another classic snake, ncurses edition.", apk="nsnake", apt="nsnake"),
+        P("ninvaders", "Space-invaders-style shooter for the terminal.", apk="ninvaders", apt="ninvaders"),
+        P("moon-buggy", "Drive a buggy across the moon and jump the craters.", apk="moon-buggy", apt="moon-buggy"),
+        P("greed", "Eat a path through a field of numbers.", apk="greed", apt="greed"),
+        P("nudoku", "Sudoku in ncurses.", apk="nudoku", apt="nudoku"),
+        P("frotz", "Interactive-fiction interpreter (Z-machine).", apk="frotz", apt="frotz"),
+        P("angband", "Deep, classic roguelike.", apk="angband", apt="angband"),
+        P("crawl", "Dungeon Crawl Stone Soup (console).", apk="crawl", apt="crawl"),
+        P("bsd-games", "A bundle of classics: adventure, battlestar, worm, robots, and more.",
+          apt="bsdgames", bin="robots"),
+    ]),
+    ("System", "See what the VM is doing", [
+        P("htop", "Interactive process viewer.", apk="htop", apt="htop"),
+        P("btop", "Resource monitor with graphs.", apk="btop", apt="btop"),
+        P("fastfetch", "System info with a distro logo.", apk="fastfetch", apt="fastfetch", pause=True),
+        P("ncdu", "Disk usage browser.", apk="ncdu", apt="ncdu", args=[("Directory", "/", "")]),
+        P("lsof", "List open files and sockets.", apk="lsof", apt="lsof", pause=True),
+        P("strace", "Trace system calls of a program.", apk="strace", apt="strace",
+          args=[("Command", "-c ls /", "")], pause=True),
+        P("tmux", "Terminal multiplexer: splits, windows, sessions.", apk="tmux", apt="tmux"),
+    ]),
+    ("Files & Editors", "Browse and edit", [
+        P("mc", "Midnight Commander: two-pane file manager.", apk="mc", apt="mc"),
+        P("nnn", "Tiny, fast file browser.", apk="nnn", apt="nnn"),
+        P("ranger", "File manager with vi keys and previews.", apk="ranger", apt="ranger"),
+        P("nano", "Simple editor.", apk="nano", apt="nano"),
+        P("micro", "Modern editor with mouse and familiar keys.", apk="micro", apt="micro"),
+        P("vim", "Vi IMproved.", apk="vim", apt="vim"),
+        P("emacs", "Emacs (no X).", apk="emacs-nox", apt="emacs-nox"),
+    ]),
+    ("Dev & Languages", "Runtimes and tools", [
+        P("python3", "Python REPL.", apk="python3", apt="python3"),
+        P("node", "Node.js REPL.", apk="nodejs", apt="nodejs"),
+        P("git", "Version control. Cloning over HTTPS works.", apk="git", apt="git", cmd=["git", "--version"], pause=True),
+        P("gcc", "C compiler (build-base).", apk="build-base", apt="build-essential", cmd=["gcc", "--version"], pause=True),
+        P("lua", "Lua interpreter.", apk="lua5.4", apt="lua5.4", bin="lua5.4"),
+        P("sqlite3", "SQLite shell.", apk="sqlite", apt="sqlite3"),
+        P("jq", "JSON processor.", apk="jq", apt="jq", cmd=["jq", "--help"], pause=True),
+    ]),
+    ("Fun & Toys", "Terminal eye candy", [
+        P("cmatrix", "The falling green code. q to quit.", apk="cmatrix", apt="cmatrix", cmd=["cmatrix", "-b"]),
+        P("sl", "A steam locomotive for people who mistype ls.", apk="sl", apt="sl", cmd=["sl"]),
+        P("figlet", "Big ASCII letters.", apk="figlet", apt="figlet", args=[("Text", "unkernel", "")], pause=True),
+        P("cowsay", "A talking cow.", apk="cowsay", apt="cowsay", args=[("Message", "moo from the browser", "")], pause=True),
+        P("fortune", "Random quotes.", apk="fortune", apt="fortune-mod", bin="fortune", pause=True),
+        P("asciiquarium", "An aquarium in your terminal.", apk="asciiquarium", apt="asciiquarium"),
+    ]),
+    ("Chat & Web", "Talk to the outside world over TCP", [
+        P("irssi", "IRC client. Plain and TLS IRC work over the proxy.", apk="irssi", apt="irssi"),
+        P("weechat", "Extensible chat client (IRC and more).", apk="weechat", apt="weechat"),
+        P("newsboat", "RSS/Atom feed reader.", apk="newsboat", apt="newsboat"),
+        P("aria2", "Fast multi-connection downloader.", apk="aria2", apt="aria2", bin="aria2c",
+          args=[("URL", "", "")], pause=True),
+    ]),
+]
+
+
+def load_catalog():
+    """Built-in catalog plus optional ~/.config/ux/catalog.json additions."""
+    cats = [(n, d, [dict(i) for i in items]) for n, d, items in CATALOG]
+    path = os.path.join(CONFIG_DIR, "catalog.json")
+    try:
+        with open(path) as f:
+            extra = json.load(f)
+        for c in extra.get("categories", []):
+            items = [P(i["name"], i.get("desc", ""), apk=i.get("apk"), apt=i.get("apt"), bin=i.get("bin"),
+                       cmd=i.get("cmd"), args=[tuple(x) for x in i.get("args", [])],
+                       pause=i.get("pause", False), note=i.get("note", "")) for i in c.get("items", [])]
+            existing = next((x for x in cats if x[0] == c["name"]), None)
+            if existing:
+                existing[2].extend(items)
+            else:
+                cats.append((c["name"], c.get("desc", ""), items))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return cats
+
+
+# ── package management ───────────────────────────────────────────────────────
+
+def pkg_manager():
+    if shutil.which("apk"):
+        return "apk"
+    if shutil.which("apt-get"):
+        return "apt"
+    return None
+
+
+def sudo_prefix():
+    if os.geteuid() == 0:
+        return []
+    return ["sudo"] if shutil.which("sudo") else []
+
+
+def install_argv(item):
+    pm = pkg_manager()
+    name = item.get(pm) if pm else None
+    if not name:
+        return None
+    if pm == "apk":
+        return sudo_prefix() + ["apk", "add", name]
+    return sudo_prefix() + ["sh", "-c", "apt-get install -y %s || (apt-get update && apt-get install -y %s)"
+                            % (name, name)]
+
+
+def is_installed(item):
+    return item["kind"] == "builtin" or shutil.which(item["bin"]) is not None
+
+
+def build_argv(item, values):
+    if item["kind"] == "builtin":
+        argv = [sys.executable, SELF] + list(item["cmd"])
+    else:
+        argv = list(item["cmd"])
+        if argv and argv[0] == "sudo":
+            argv = sudo_prefix() + argv[1:]
+    for (label, default, flag), val in zip(item["args"], values):
+        val = val.strip()
+        if not val:
+            continue
+        if flag == "":  # free-form: split like a shell
+            import shlex
+            argv += shlex.split(val)
+        elif flag:
+            argv += [flag, val]
+        else:
+            argv.append(val)
+    return argv
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  The catalog TUI
+# ════════════════════════════════════════════════════════════════════════════
+
+LOGO = [
+    r" _   ___  __",
+    r"| | | \ \/ /",
+    r"| |_| |>  < ",
+    r" \___//_/\_\ ",
+]
+
+
+class App:
+    def __init__(self, scr):
+        self.scr = scr
+        self.cats = load_catalog()
+        self.cat = 0
+        self.sel = [0] * len(self.cats)
+        self.top = [0] * len(self.cats)
+        self.focus = "items"
+        self.search = None  # None = not searching; str = filter text
+        self.searching = False
+        self.msg = ""
+        self.net = "checking..."
+        self.distro, _ = distro()
+        self.pm = pkg_manager()
+        self.uni = "utf" in (locale.getpreferredencoding(False) or "").lower() and not os.environ.get("UX_ASCII")
+        self.hits = []  # (y, x0, x1, kind, index) mouse targets
+        self.installed = {}
+        self.refresh_installed()
+        threading.Thread(target=self.check_net, daemon=True).start()
+
+    # ── state helpers ──
+    def refresh_installed(self):
+        for _, _, items in self.cats:
+            for it in items:
+                self.installed[id(it)] = is_installed(it)
+
+    def check_net(self):
+        mode, _ = dns_mode()
+        r = probe_rtt("cloudflare.com", 443, timeout=6)
+        if r["error"]:
+            self.net = "offline"
+        else:
+            self.net = "online %s%s" % (ms(rtt_of(r)), " via proxy" if mode == "placeholder" else "")
+
+    def items(self):
+        if self.search:
+            q = self.search.lower()
+            return [it for _, _, items in self.cats for it in items
+                    if q in it["name"].lower() or q in it["desc"].lower()]
+        return self.cats[self.cat][2]
+
+    def sym(self, u, a):
+        return u if self.uni else a
+
+    # ── drawing ──
+    def draw(self):
+        s = self.scr
+        s.erase()
+        H, W = s.getmaxyx()
+        self.hits = []
+        if H < 12 or W < 40:
+            center_msg(s, ["ux needs at least 40x12", "now %dx%d" % (W, H), "q quits"])
+            s.refresh()
+            return
+        # header
+        title = " %s ux %s unkernel app explorer " % (self.sym("▣", "#"), self.sym("·", "-"))
+        right = " %s  net: %s " % (self.distro[:24], self.net)
+        put(s, 0, 0, " " * W, cp(4, curses.A_REVERSE))
+        put(s, 0, 0, title, cp(4, curses.A_REVERSE | curses.A_BOLD))
+        if len(title) + len(right) < W:
+            put(s, 0, W - len(right), right, cp(4, curses.A_REVERSE))
+
+        dh = 7 if H >= 22 else 5
+        body_top, body_bot = 1, H - 1 - dh  # body rows [body_top, body_bot)
+        wide = W >= 64
+        if wide:
+            cw = min(26, max(18, W // 4))
+            self.draw_cats(0, body_top, cw, body_bot - body_top)
+            self.draw_items(cw + 1, body_top, W - cw - 1, body_bot - body_top)
+        else:
+            self.draw_tabs(body_top, W)
+            self.draw_items(0, body_top + 1, W, body_bot - body_top - 1)
+        self.draw_detail(body_bot, W, dh)
+        self.draw_footer(H - 1, W)
+        s.refresh()
+
+    def box(self, y, x, h, w, title, active):
+        win = self.scr.derwin(h, w, y, x)
+        attr = cp(4, curses.A_BOLD) if active else curses.A_DIM
+        win.attron(attr)
+        win.box()
+        win.attroff(attr)
+        if title:
+            put(win, 0, 2, " %s " % title[:w - 6], attr)
+        return win
+
+    def draw_cats(self, x, y, w, h):
+        win = self.box(y, x, h, w, "Categories", self.focus == "cats" and not self.search)
+        for i, (name, _, items) in enumerate(self.cats):
+            if i >= h - 2:
+                break
+            label = " %d %s" % (i + 1, name) if i < 9 else "   " + name
+            cnt = str(len(items))
+            line = label[:w - 4 - len(cnt)].ljust(w - 3 - len(cnt)) + cnt
+            attr = 0
+            if i == self.cat and not self.search:
+                attr = cp(1, curses.A_REVERSE | curses.A_BOLD) if self.focus == "cats" else cp(1, curses.A_BOLD)
+            put(win, i + 1, 1, line[:w - 2], attr)
+            self.hits.append((y + i + 1, x + 1, x + w - 1, "cat", i))
+        if h - 2 - len(self.cats) >= len(LOGO) + 1:
+            for j, l in enumerate(LOGO):
+                put(win, h - 1 - len(LOGO) + j, max(1, (w - len(l)) // 2), l, cp(4, curses.A_DIM))
+
+    def draw_tabs(self, y, W):
+        name = self.cats[self.cat][0] if not self.search else "search"
+        txt = " %s %s %s  %d/%d " % (self.sym("◂", "<"), name, self.sym("▸", ">"), self.cat + 1, len(self.cats))
+        put(self.scr, y, 0, " " * W, curses.A_REVERSE)
+        put(self.scr, y, max(0, (W - len(txt)) // 2), txt, cp(1, curses.A_REVERSE | curses.A_BOLD))
+
+    def draw_items(self, x, y, w, h):
+        items = self.items()
+        title = ("Search: %s" % self.search) if self.search else self.cats[self.cat][0]
+        win = self.box(y, x, h, w, title, self.focus == "items" or bool(self.search))
+        rows = h - 2
+        if not items:
+            put(win, 1, 2, "nothing matches" if self.search else "(empty)", curses.A_DIM)
+            return
+        ci = self.cur_index()
+        top = self.top[self.cat] if not self.search else max(0, ci - rows + 1)
+        if ci < top:
+            top = ci
+        if ci >= top + rows:
+            top = ci - rows + 1
+        if not self.search:
+            self.top[self.cat] = top
+        nw = min(24, max(12, max(len(it["name"]) for it in items) + 1))
+        for r in range(rows):
+            i = top + r
+            if i >= len(items):
+                break
+            it = items[i]
+            inst = self.installed.get(id(it), False)
+            if it["kind"] == "builtin":
+                mark, mattr, tag = self.sym("★", "*"), cp(2, curses.A_BOLD), "built-in"
+            elif inst:
+                mark, mattr, tag = self.sym("●", "+"), cp(1, curses.A_BOLD), "installed"
+            elif self.pm and it.get(self.pm):
+                mark, mattr, tag = self.sym("○", "o"), curses.A_DIM, "get"
+            else:
+                mark, mattr, tag = self.sym("·", "."), curses.A_DIM, "n/a"
+            selected = i == ci
+            base = curses.A_REVERSE if selected and (self.focus == "items" or self.search) else (
+                curses.A_BOLD if selected else 0)
+            inner = w - 2
+            line = " " * inner
+            put(win, r + 1, 1, line, base)
+            put(win, r + 1, 2, mark, mattr | base)
+            put(win, r + 1, 4, it["name"][:nw - 1], base | curses.A_BOLD)
+            descw = inner - nw - 4 - len(tag) - 2
+            if descw > 8:
+                put(win, r + 1, 4 + nw, it["desc"][:descw], base | (0 if selected else curses.A_DIM))
+            put(win, r + 1, inner - len(tag), tag, base | (mattr if not selected else 0))
+            self.hits.append((y + r + 1, x + 1, x + w - 1, "item", i))
+        if len(items) > rows:
+            pos = int(top / max(1, len(items) - rows) * (rows - 1))
+            put(win, 1 + pos, w - 1, self.sym("┃", "#"), cp(4))
+
+    def cur_index(self):
+        items = self.items()
+        if not items:
+            return 0
+        if self.search:
+            self.sel_search = min(getattr(self, "sel_search", 0), len(items) - 1)
+            return self.sel_search
+        self.sel[self.cat] = min(self.sel[self.cat], len(items) - 1)
+        return self.sel[self.cat]
+
+    def set_index(self, i):
+        n = len(self.items())
+        if not n:
+            return
+        i = max(0, min(n - 1, i))
+        if self.search:
+            self.sel_search = i
+        else:
+            self.sel[self.cat] = i
+
+    def current(self):
+        items = self.items()
+        return items[self.cur_index()] if items else None
+
+    def draw_detail(self, y, W, h):
+        win = self.box(y, 0, h, W, "Details", False)
+        it = self.current()
+        if not it:
+            put(win, 1, 2, self.cats[self.cat][1], curses.A_DIM)
+            return
+        put(win, 1, 2, it["name"], cp(2, curses.A_BOLD))
+        if it["kind"] == "builtin":
+            how = "ux " + " ".join(it["cmd"])
+            status = ("built in", cp(2))
+        else:
+            pm = self.pm
+            pkgname = it.get(pm) if pm else None
+            how = " ".join(it["cmd"])
+            if self.installed.get(id(it)):
+                status = ("installed", cp(1, curses.A_BOLD))
+            elif pkgname:
+                status = ("Enter installs '%s' via %s" % (pkgname, pm), cp(2))
+            else:
+                status = ("not packaged for %s" % (self.distro or "this distro"), cp(3))
+        put(win, 1, 2 + len(it["name"]) + 2, status[0][:W - len(it["name"]) - 8], status[1])
+        wrap = textwrap.wrap(it["desc"] + ((" " + it["note"]) if it.get("note") else ""), W - 4)
+        lines_avail = h - 3
+        for j, l in enumerate(wrap[:max(1, lines_avail - 1)]):
+            put(win, 2 + j, 2, l)
+        put(win, h - 2, 2, ("$ " + how)[:W - 4], curses.A_DIM)
+
+    def draw_footer(self, y, W):
+        if self.searching:
+            txt = " /%s_   Enter: keep  Esc: clear" % (self.search or "")
+            put(self.scr, y, 0, txt.ljust(W), cp(2, curses.A_REVERSE))
+            return
+        if self.msg:
+            put(self.scr, y, 0, (" " + self.msg).ljust(W), cp(2, curses.A_REVERSE))
+            return
+        keys = [("Enter", "run"), ("/", "search"), ("Tab", "pane"), ("i", "install"),
+                ("?", "help"), ("q", "quit")]
+        x = 0
+        put(self.scr, y, 0, " " * W, curses.A_REVERSE)
+        for k, v in keys:
+            seg = " %s %s " % (k, v)
+            if x + len(seg) > W:
+                break
+            put(self.scr, y, x, " " + k, curses.A_REVERSE | curses.A_BOLD)
+            put(self.scr, y, x + 1 + len(k), " %s " % v, curses.A_REVERSE)
+            x += len(seg) + 1
+
+    # ── dialogs ──
+    def form(self, title, fields):
+        """fields: list of (label, default). Returns list of strings or None."""
+        vals = [str(d) for _, d in fields]
+        cur = 0
+        curses.curs_set(1)
+        try:
+            while True:
+                H, W = self.scr.getmaxyx()
+                w = min(W - 4, 70)
+                h = len(fields) * 2 + 3
+                y0, x0 = max(0, (H - h) // 2), (W - w) // 2
+                win = curses.newwin(h, w, y0, x0)
+                win.keypad(True)
+                win.attron(cp(4, curses.A_BOLD))
+                win.box()
+                win.attroff(cp(4, curses.A_BOLD))
+                put(win, 0, 2, " %s " % title[:w - 6], cp(4, curses.A_BOLD))
+                for i, (label, _) in enumerate(fields):
+                    put(win, 1 + i * 2, 2, label[:w - 4], curses.A_BOLD if i == cur else curses.A_DIM)
+                    v = vals[i]
+                    fw = w - 6
+                    shown = v[-fw:]
+                    put(win, 2 + i * 2, 2, "> ", cp(2))
+                    put(win, 2 + i * 2, 4, shown.ljust(fw), curses.A_UNDERLINE if i == cur else 0)
+                put(win, h - 1, 2, " Enter: run  Tab: next field  Esc: cancel ", curses.A_DIM)
+                v = vals[cur]
+                win.move(2 + cur * 2, 4 + min(len(v), w - 6))
+                win.refresh()
+                ch = read_key(win)
+                if ch == "\x1b":
+                    return None
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    return vals
+                if ch in ("\t", curses.KEY_DOWN):
+                    cur = (cur + 1) % len(fields)
+                elif ch in (curses.KEY_BTAB, curses.KEY_UP):
+                    cur = (cur - 1) % len(fields)
+                elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    vals[cur] = vals[cur][:-1]
+                elif ch == "\x15":  # Ctrl-U clears
+                    vals[cur] = ""
+                elif ch == curses.KEY_RESIZE:
+                    self.draw()
+                elif isinstance(ch, str) and ch.isprintable():
+                    vals[cur] += ch
+        finally:
+            curses.curs_set(0)
+            self.draw()
+
+    def confirm(self, text):
+        H, W = self.scr.getmaxyx()
+        lines = textwrap.wrap(text, min(W - 8, 60))
+        w = max(len(l) for l in lines) + 6
+        h = len(lines) + 4
+        win = curses.newwin(h, w, max(0, (H - h) // 2), max(0, (W - w) // 2))
+        win.attron(cp(2, curses.A_BOLD))
+        win.box()
+        win.attroff(cp(2, curses.A_BOLD))
+        for i, l in enumerate(lines):
+            put(win, 1 + i, 3, l)
+        put(win, h - 2, 3, "[y]es   [n]o", curses.A_BOLD)
+        win.refresh()
+        while True:
+            ch = win.getch()
+            if ch in (ord("y"), ord("Y"), 10, 13):
+                return True
+            if ch in (ord("n"), ord("N"), 27, ord("q")):
+                return False
+
+    def help(self):
+        H, W = self.scr.getmaxyx()
+        text = LOGO + ["", "ux %s - unkernel app explorer" % VERSION, "",
+                       "Up/Down j/k     move          Left/Right h/l  categories",
+                       "Enter           run (installs first if needed)",
+                       "i               install only  r  rescan installed",
+                       "/               search all    Esc  clear search",
+                       "1-9             jump to category   Tab  switch pane",
+                       "mouse           click selects, click again runs",
+                       "q               quit", "",
+                       "Every built-in tool also works from the shell:",
+                       "  ux ping example.com     ux trace example.com",
+                       "  ux dns example.com      ux http https://example.com",
+                       "  ux check                ux --help", "",
+                       "Add your own apps in ~/.config/ux/catalog.json", "",
+                       "press any key"]
+        w = min(W - 2, max(len(t) for t in text) + 6)
+        h = min(H - 2, len(text) + 2)
+        win = curses.newwin(h, w, max(0, (H - h) // 2), max(0, (W - w) // 2))
+        win.attron(cp(4, curses.A_BOLD))
+        win.box()
+        win.attroff(cp(4, curses.A_BOLD))
+        for i, t in enumerate(text[:h - 2]):
+            put(win, 1 + i, 3, t, cp(4, curses.A_BOLD) if i < len(LOGO) else 0)
+        win.refresh()
+        win.getch()
+
+    # ── running things ──
+    def shell(self, argv, pause, banner):
+        curses.def_prog_mode()
+        curses.endwin()
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        rc = None
+        try:
+            sys.stdout.write("\033[2J\033[H")
+            print(bold(cyan("ux %s " % ARROW)) + bold(banner))
+            shown = ["ux"] + argv[2:] if argv[:2] == [sys.executable, SELF] else argv
+            print(dim("$ " + " ".join(shown)))
+            print()
+            sys.stdout.flush()
+            try:
+                rc = subprocess.call(argv, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+            except FileNotFoundError:
+                print(red("command not found: %s" % argv[0]))
+                rc = 127
+            except OSError as e:
+                print(red(str(e)))
+                rc = 1
+            if pause or rc:
+                if rc:
+                    print(red("\n[exit status %s]" % rc))
+                print(dim("\n[ press Enter to return to ux ]"), end="", flush=True)
+                try:
+                    input()
+                except (EOFError, KeyboardInterrupt):
+                    pass
+        finally:
+            signal.signal(signal.SIGINT, old)
+            curses.reset_prog_mode()
+            self.scr.clear()
+            curses.curs_set(0)
+        return rc
+
+    def install(self, it):
+        argv = install_argv(it)
+        if not argv:
+            self.msg = "%s isn't packaged for this distro" % it["name"]
+            return False
+        rc = self.shell(argv, pause=False, banner="installing %s" % it["name"])
+        self.refresh_installed()
+        if rc == 0 and self.installed.get(id(it)):
+            self.msg = "%s installed" % it["name"]
+            return True
+        if rc == 0:
+            self.msg = "installed, but '%s' wasn't found on PATH" % it["bin"]
+        else:
+            self.msg = "install failed (exit %s) - package may not exist for this release" % rc
+        return False
+
+    def run(self, it):
+        if it["kind"] == "pkg" and not self.installed.get(id(it)):
+            pkg = it.get(self.pm) if self.pm else None
+            if not pkg:
+                self.msg = "%s isn't packaged for %s" % (it["name"], self.distro)
+                return
+            if not self.confirm("%s is not installed. Install package '%s' with %s now?" % (it["name"], pkg, self.pm)):
+                return
+            if not self.install(it):
+                return
+        vals = []
+        if it["args"]:
+            vals = self.form(it["name"], [(l, d) for l, d, _ in it["args"]])
+            if vals is None:
+                return
+        argv = build_argv(it, vals)
+        self.shell(argv, it["pause"], it["name"])
+        self.msg = ""
+
+    # ── main loop ──
+    def loop(self):
+        self.scr.timeout(400)
+        net_seen = self.net
+        while True:
+            self.draw()
+            try:
+                ch = read_key(self.scr, after=400)
+            except curses.error:
+                if self.net != net_seen:
+                    net_seen = self.net
+                continue
+            if ch != curses.KEY_RESIZE and not self.searching:
+                self.msg = ""
+            if self.searching:
+                if ch == "\x1b":
+                    self.search, self.searching = None, False
+                elif ch in ("\n", "\r", curses.KEY_ENTER):
+                    self.searching = False
+                    if not self.search:
+                        self.search = None
+                elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    self.search = (self.search or "")[:-1]
+                elif ch in (curses.KEY_UP, curses.KEY_DOWN):
+                    self.set_index(self.cur_index() + (1 if ch == curses.KEY_DOWN else -1))
+                elif isinstance(ch, str) and ch.isprintable():
+                    self.search = (self.search or "") + ch
+                    self.sel_search = 0
+                continue
+            if isinstance(ch, str):
+                key = ch
+            else:
+                key = ch
+            n = len(self.items())
+            if key in ("q", "Q"):
+                return
+            elif key == "\x1b":
+                if self.search is not None:
+                    self.search = None
+            elif key == "/":
+                self.searching = True
+                self.search = ""
+                self.sel_search = 0
+            elif key == "?":
+                self.help()
+            elif key == "r":
+                self.refresh_installed()
+                self.msg = "rescanned installed programs"
+            elif key in ("\t", curses.KEY_BTAB):
+                self.focus = "cats" if self.focus == "items" else "items"
+            elif isinstance(key, str) and key in "123456789" and int(key) <= len(self.cats):
+                self.search = None
+                self.cat = int(key) - 1
+                self.focus = "items"
+            elif key in (curses.KEY_UP, "k"):
+                if self.focus == "cats" and not self.search:
+                    self.cat = (self.cat - 1) % len(self.cats)
+                else:
+                    self.set_index(self.cur_index() - 1)
+            elif key in (curses.KEY_DOWN, "j"):
+                if self.focus == "cats" and not self.search:
+                    self.cat = (self.cat + 1) % len(self.cats)
+                else:
+                    self.set_index(self.cur_index() + 1)
+            elif key in (curses.KEY_PPAGE,):
+                self.set_index(self.cur_index() - 10)
+            elif key in (curses.KEY_NPAGE,):
+                self.set_index(self.cur_index() + 10)
+            elif key in (curses.KEY_HOME, "g"):
+                self.set_index(0)
+            elif key in (curses.KEY_END, "G"):
+                self.set_index(n - 1)
+            elif key in (curses.KEY_LEFT, "h"):
+                if self.scr.getmaxyx()[1] < 64 or self.focus == "cats":
+                    self.search = None
+                    self.cat = (self.cat - 1) % len(self.cats)
+                else:
+                    self.focus = "cats"
+            elif key in (curses.KEY_RIGHT, "l"):
+                if self.scr.getmaxyx()[1] < 64:
+                    self.search = None
+                    self.cat = (self.cat + 1) % len(self.cats)
+                else:
+                    self.focus = "items"
+            elif key in ("\n", "\r", curses.KEY_ENTER, " "):
+                if self.focus == "cats" and not self.search:
+                    self.focus = "items"
+                elif self.current():
+                    self.run(self.current())
+            elif key == "i":
+                it = self.current()
+                if it and it["kind"] == "pkg":
+                    if self.installed.get(id(it)):
+                        self.msg = "%s is already installed" % it["name"]
+                    else:
+                        self.install(it)
+                elif it:
+                    self.msg = "%s is built in - nothing to install" % it["name"]
+            elif key == curses.KEY_MOUSE:
+                self.mouse()
+
+    def mouse(self):
+        try:
+            _, mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return
+        if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+            self.set_index(self.cur_index() - 1)
+            return
+        if bstate & getattr(curses, "BUTTON5_PRESSED", 0x200000):
+            self.set_index(self.cur_index() + 1)
+            return
+        for y, x0, x1, kind, idx in self.hits:
+            if y == my and x0 <= mx < x1:
+                if kind == "cat":
+                    self.search = None
+                    self.cat, self.focus = idx, "cats"
+                else:
+                    if idx == self.cur_index() and self.focus == "items":
+                        self.run(self.current())
+                    else:
+                        self.set_index(idx)
+                        self.focus = "items"
+                return
+
+
+def splash(scr):
+    H, W = scr.getmaxyx()
+    scr.erase()
+    lines = LOGO + ["", "unkernel app explorer", "", "loading catalog..."]
+    top = max(0, H // 2 - len(lines) // 2)
+    for i, l in enumerate(lines):
+        put(scr, top + i, max(0, (W - len(l)) // 2), l, cp(4, curses.A_BOLD) if i < len(LOGO) else curses.A_DIM)
+    scr.refresh()
+    scr.timeout(500)
+    scr.getch()
+
+
+def tui(scr):
+    curses.curs_set(0)
+    _colors()
+    try:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, "REPORT_MOUSE_POSITION", 0))
+        curses.mouseinterval(0)
+    except curses.error:
+        pass
+    scr.keypad(True)
+    if not os.environ.get("UX_NO_SPLASH"):
+        splash(scr)
+    App(scr).loop()
+
+
+def curses_wrapper(fn):
+    """curses.wrapper with fallbacks for unknown TERM values."""
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    if "utf" in (locale.getpreferredencoding(False) or "").lower():
+        os.environ.setdefault("NCURSES_NO_UTF8_ACS", "1")
+    tried = []
+    for term in [os.environ.get("TERM")] + ["xterm-256color", "xterm", "vt100"]:
+        if not term or term in tried:
+            continue
+        tried.append(term)
+        os.environ["TERM"] = term
+        try:
+            return curses.wrapper(fn)
+        except curses.error as e:
+            if "setupterm" in str(e) or "terminal" in str(e).lower():
+                continue
+            raise
+    fail("no usable terminal description (tried %s). On Alpine: apk add ncurses-terminfo-base" % ", ".join(tried))
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  CLI
+# ════════════════════════════════════════════════════════════════════════════
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="ux", description="unkernel app explorer. Run with no arguments for the catalog.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="examples:\n  ux                         open the catalog\n"
+               "  ux check                   internet health check\n"
+               "  ux ping github.com         TCP/TLS ping\n"
+               "  ux trace example.com       local path + real traceroute from a probe\n"
+               "  ux world ping 1.1.1.1 --from Europe --limit 5\n"
+               "  ux dns example.com -t MX   real DNS via DNS-over-HTTPS\n"
+               "  ux game snake              play")
+    p.add_argument("--version", action="version", version="ux " + VERSION)
+    sub = p.add_subparsers(dest="cmd", metavar="<tool>")
+
+    def add(name, fn, **kw):
+        sp = sub.add_parser(name, help=fn.__doc__.strip().splitlines()[0], description=fn.__doc__.strip(), **kw)
+        sp.set_defaults(fn=fn)
+        return sp
+
+    sp = add("info", cmd_info)
+    sp.add_argument("--offline", action="store_true", help="skip the public IP lookup")
+    add("check", cmd_check)
+    sp = add("ping", cmd_ping)
+    sp.add_argument("host")
+    sp.add_argument("-p", "--port", type=int, default=443)
+    sp.add_argument("-c", "--count", type=int, default=5, help="0 = until Ctrl-C")
+    sp.add_argument("-i", "--interval", type=float, default=1.0)
+    sp.add_argument("-W", "--timeout", type=float, default=5.0)
+    sp.add_argument("--icmp", action="store_true", help="use the system ICMP ping (gateway only on unkernel)")
+    sp = add("trace", cmd_trace)
+    sp.add_argument("host")
+    sp.add_argument("--from", dest="where", default="world", help="probe location: city, country, continent, ASN")
+    sp.add_argument("--protocol", default="ICMP", choices=["ICMP", "TCP", "UDP"])
+    sp.add_argument("--mtr", action="store_true", help="mtr instead of traceroute")
+    sp.add_argument("--local", action="store_true", help="only show the local path")
+    sp = add("world", cmd_world)
+    sp.add_argument("type", choices=["ping", "traceroute", "mtr", "dns", "http"])
+    sp.add_argument("target")
+    sp.add_argument("--from", dest="where", default="world")
+    sp.add_argument("--limit", type=int, default=3)
+    sp.add_argument("--qtype", default="A", help="record type for dns")
+    sp.add_argument("--protocol", default="ICMP")
+    sp = add("dns", cmd_dns)
+    sp.add_argument("name")
+    sp.add_argument("-t", "--type", action="append", help="record type (repeatable)")
+    sp = add("http", cmd_http)
+    sp.add_argument("url")
+    sp.add_argument("-I", "--head", action="store_true")
+    sp.add_argument("-k", "--insecure", action="store_true")
+    sp.add_argument("-q", "--quiet", action="store_true", help="hide headers")
+    sp.add_argument("--no-follow", action="store_true")
+    sp.add_argument("--max-redirects", type=int, default=5)
+    sp.add_argument("--timeout", type=float, default=15)
+    sp = add("tls", cmd_tls)
+    sp.add_argument("host")
+    sp.add_argument("--timeout", type=float, default=10)
+    sp = add("scan", cmd_scan)
+    sp.add_argument("host")
+    sp.add_argument("-p", "--ports", help="e.g. 22,80,443,8000-8100")
+    sp.add_argument("--timeout", type=float, default=3)
+    sp.add_argument("--workers", type=int, default=32)
+    sp.add_argument("--all", action="store_true", help="also list closed ports")
+    sp = add("speed", cmd_speed)
+    sp.add_argument("--mb", type=float, default=10)
+    sp.add_argument("--no-upload", action="store_true")
+    sp = add("whois", cmd_whois)
+    sp.add_argument("query")
+    sp.add_argument("--full", action="store_true")
+    sp = add("myip", cmd_myip)
+    sp.add_argument("--json", action="store_true")
+    sp = add("conns", cmd_conns)
+    sp.add_argument("-l", "--listening", action="store_true")
+    sp = add("ifstat", cmd_ifstat)
+    sp.add_argument("-i", "--interval", type=float, default=1.0)
+    sp = add("ipcalc", cmd_ipcalc)
+    sp.add_argument("cidr")
+    sp = add("game", cmd_game)
+    sp.add_argument("name", choices=sorted(GAMES))
+    sub.add_parser("list", help="print the catalog").set_defaults(fn=cmd_list)
+    return p
+
+
+def cmd_list(a):
+    """Print the catalog as text."""
+    for name, desc, items in load_catalog():
+        header(name)
+        for it in items:
+            tag = "built-in" if it["kind"] == "builtin" else ("installed" if is_installed(it) else "")
+            print("  %-22s %-10s %s" % (bold(it["name"][:22]), green(tag), dim(it["desc"][:term_width() - 38])))
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if not getattr(args, "fn", None):
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            fail("the catalog needs an interactive terminal (try: ux --help)")
+        curses_wrapper(tui)
+        return
+    try:
+        args.fn(args)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)
+    except BrokenPipeError:
+        pass
+
+
+if __name__ == "__main__":
+    main()
