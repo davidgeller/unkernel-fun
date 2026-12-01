@@ -2182,8 +2182,14 @@ class App:
 
     # ── running things ──
     def shell(self, argv, pause, banner):
-        curses.def_prog_mode()
-        curses.endwin()
+        # Leave curses for the child. Guarded: back-to-back commands (install,
+        # then run) must not call endwin() while curses is already suspended.
+        if not curses.isendwin():
+            curses.def_prog_mode()
+            try:
+                curses.endwin()
+            except curses.error:
+                pass
         old = signal.signal(signal.SIGINT, signal.SIG_IGN)
         rc = None
         try:
@@ -2213,7 +2219,11 @@ class App:
             signal.signal(signal.SIGINT, old)
             curses.reset_prog_mode()
             self.scr.clear()
-            curses.curs_set(0)
+            self.scr.refresh()  # leaves the endwin state so the next shell() works
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
         return rc
 
     def install(self, it):
@@ -2403,6 +2413,32 @@ def tui(scr):
     App(scr).loop()
 
 
+def _wrapper(fn):
+    """curses.wrapper, but restoring the terminal never raises."""
+    scr = curses.initscr()
+    try:
+        curses.noecho()
+        curses.cbreak()
+        scr.keypad(True)
+        try:
+            curses.start_color()
+        except curses.error:
+            pass
+        return fn(scr)
+    finally:
+        try:
+            scr.keypad(False)
+            curses.echo()
+            curses.nocbreak()
+        except curses.error:
+            pass
+        if not curses.isendwin():
+            try:
+                curses.endwin()
+            except curses.error:
+                pass
+
+
 def curses_wrapper(fn):
     """curses.wrapper with fallbacks for unknown TERM values."""
     locale.setlocale(locale.LC_ALL, "")
@@ -2416,7 +2452,7 @@ def curses_wrapper(fn):
         tried.append(term)
         os.environ["TERM"] = term
         try:
-            return curses.wrapper(fn)
+            return _wrapper(fn)
         except curses.error as e:
             if "setupterm" in str(e) or "terminal" in str(e).lower():
                 continue

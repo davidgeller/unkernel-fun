@@ -109,5 +109,59 @@ class Offline(unittest.TestCase):
         self.assertNotIn("Junk", out)
 
 
+TUI_SCRIPT = r"""
+import importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("ux", sys.argv[1])
+spec = importlib.util.spec_from_loader("ux", loader); ux = importlib.util.module_from_spec(spec)
+loader.exec_module(ux)
+bindir = sys.argv[2]; os.environ["PATH"] = bindir + ":" + os.environ["PATH"]
+fake = os.path.join(bindir, "fakeprog")
+ux.CATALOG[:] = [("Test", "t", [ux.P("fakeprog", "fake", apk="fakeprog", apt="fakeprog", pause=True)])]
+ux.install_argv = lambda it: ["sh", "-c", "printf '#!/bin/sh\\necho FAKEPROG-RAN\\n' > %s && chmod +x %s" % (fake, fake)]
+ux.main([])
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs a Linux pty")
+class TuiInstallThenRun(unittest.TestCase):
+    """Regression: installing a package then running it crashed with endwin() returned ERR."""
+
+    def test_install_then_run(self):
+        import pty, select, struct, fcntl, termios, tempfile, time
+        tmp = tempfile.mkdtemp()
+        script = os.path.join(tmp, "drive.py")
+        with open(script, "w") as f:
+            f.write(TUI_SCRIPT)
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.update(TERM="xterm-256color", LANG="C.UTF-8", UX_NO_SPLASH="1",
+                              HOME=tmp)
+            os.execv(sys.executable, [sys.executable, script,
+                                      os.path.join(HERE, "..", "ux"), tmp])
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        out = b""
+
+        def pump(t):
+            nonlocal out
+            end = time.time() + t
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if r:
+                    try:
+                        out += os.read(fd, 65536)
+                    except OSError:
+                        return
+        pump(1.0)
+        # Enter (install prompt) -> y (install, then run) -> Enter (back) -> Enter (run again) -> Enter -> q
+        for key in (b"\r", b"y", b"\r", b"\r", b"\r", b"q"):
+            os.write(fd, key)
+            pump(0.6)
+        _, status = os.waitpid(pid, 0)
+        text = out.decode("utf-8", "replace")
+        self.assertNotIn("Traceback", text)
+        self.assertGreaterEqual(text.count("FAKEPROG-RAN"), 2)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
